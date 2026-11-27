@@ -27,10 +27,13 @@ type
     constructor Create(AWorld: TWorld; APlayer: TPlayer; ARes: TResources);
     destructor Destroy; override;
     procedure Tick;
+    procedure TickLights;
     procedure Use;
     procedure Cross(OldX, OldY: Integer);
     procedure Shoot(Ln: TLine);
-    procedure MonsterUse(Ln: TLine);
+    function MonsterUse(Ln: TLine): Boolean;
+    procedure MonsterCross(Ln: TLine);
+    procedure SpawnMap;
   private
     FWorld: TWorld;
     FPlayer: TPlayer;
@@ -39,7 +42,6 @@ type
     FLights: TObjectList;
     FButtons: TObjectList;
     FScrolls: TObjectList;
-    FRnd: Cardinal;
     function Rnd: Integer;
     function LowestCeiling(Sec: TSector): Integer;
     function LowestFloor(Sec: TSector): Integer;
@@ -68,9 +70,7 @@ type
     function LightOn(Ln: TLine; Bright: Integer): Boolean;
     function LightsOff(Ln: TLine): Boolean;
     function StartStrobe(Ln: TLine): Boolean;
-    procedure SpawnMap;
     procedure TickOne(Mv: TObject);
-    procedure TickLights;
     procedure ChangeSwitch(Ln: TLine; Again: Boolean);
     procedure UseSpecial(Ln: TLine; Side: Integer);
     procedure CrossSpecial(Ln: TLine; Side: Integer);
@@ -86,7 +86,7 @@ type
 implementation
 
 uses
-  System.SysUtils, Doom.Compat, Doom.Tables, Doom.Sound;
+  System.SysUtils, Doom.Compat, Doom.Tables, Doom.Sound, Doom.Rng;
 
 const
   VDOORSPEED = 2 * 65536;
@@ -127,6 +127,7 @@ const
   DEST_UP24 = 6;
   DEST_UP32 = 7;
   DEST_UP512 = 8;
+  DEST_TURBO = 9;
   LIGHT_FLASH = 0;
   LIGHT_STROBE = 1;
   LIGHT_GLOW = 2;
@@ -209,12 +210,10 @@ begin
   FWorld := AWorld;
   FPlayer := APlayer;
   FRes := ARes;
-  FRnd := 1;
   FThinkers := TObjectList.Create(True);
   FLights := TObjectList.Create(True);
   FButtons := TObjectList.Create(True);
   FScrolls := TObjectList.Create(False);
-  SpawnMap;
 end;
 
 destructor TSpecials.Destroy;
@@ -238,8 +237,9 @@ end;
 
 function TSpecials.Rnd: Integer;
 begin
-  FRnd := FRnd * 1664525 + 1013904223;
-  Result := (FRnd shr 24) and 255;
+  // Mesma tabela do spawn e do tiro. O DEMO1 chega no indice 121 porque as luzes
+  // sorteiam depois das coisas; um LCG separado deixava o indice em 114.
+  Result := GameRandom;
 end;
 
 function TSpecials.Swapped(const Name: string): string;
@@ -400,14 +400,11 @@ begin
 end;
 
 function TSpecials.Settle(Sec: TSector; Crush: Boolean): Boolean;
-var
-  Sub: TSubsector;
 begin
   Result := True;
   if (FPlayer = nil) or (Sec = nil) then
     Exit;
-  Sub := FWorld.PointInSubsector(FPlayer.X, FPlayer.Y);
-  if (Sub = nil) or (Sub.Sector <> Sec) then
+  if not FPlayer.NearSector(FWorld, Sec) then
     Exit;
   Result := FPlayer.ClipSector(FWorld, Sec.FloorHeight, Sec.CeilingHeight);
   if Result or not Crush then
@@ -608,7 +605,7 @@ begin
     Plat.Low := LowestFloor(Sec);
     if Plat.Low = Plat.High then
       Plat.Low := AsI32(Int64(Plat.High) - 8 * 65536);
-    Plat.Speed := PLATSPEED;
+    Plat.Speed := PLATSPEED * 4;
     if Blaze then
       Plat.Speed := PLATSPEED * 8;
     Plat.Wait := PLATWAIT;
@@ -639,7 +636,10 @@ begin
     if Amount <> 0 then
       High := AsI32(Int64(Sec.FloorHeight) + Amount)
     else
+    begin
       High := NextHighest(Sec, Sec.FloorHeight);
+      Sec.Special := 0;
+    end;
     if Pic <> '' then
       Sec.FloorPic := Pic;
     Plat := TPlat.Create;
@@ -721,6 +721,12 @@ begin
     DEST_UP24: Result := AsI32(Int64(Sec.FloorHeight) + 24 * 65536);
     DEST_UP32: Result := AsI32(Int64(Sec.FloorHeight) + 32 * 65536);
     DEST_UP512: Result := AsI32(Int64(Sec.FloorHeight) + 512 * 65536);
+    DEST_TURBO:
+      begin
+        Result := HighestFloor(Sec);
+        if Result <> Sec.FloorHeight then
+          Result := AsI32(Int64(Result) + 8 * 65536);
+      end;
   else
     Result := LowestFloor(Sec);
   end;
@@ -1513,7 +1519,7 @@ begin
     122: Ok := DoPlatDown(Ln, True);
     18, 131: Ok := DoFloor(Ln, DEST_NEXT, 1, FLOORSPEED * (1 + 3 * Ord(Spec = 131)), False);
     23: Ok := DoFloor(Ln, DEST_LOWEST, -1, 0, False);
-    71: Ok := DoFloor(Ln, DEST_HIGHEST, -1, 0, False);
+    71: Ok := DoFloor(Ln, DEST_TURBO, -1, FLOORSPEED * 4, False);
     101: Ok := DoFloor(Ln, DEST_CEIL, 1, 0, False);
     102: Ok := DoFloor(Ln, DEST_HIGHEST, -1, 0, False);
     7: Ok := DoStairs(Ln, 8 * 65536, FLOORSPEED div 4);
@@ -1542,7 +1548,7 @@ begin
     67: begin Ok := DoPlatUp(Ln, 32 * 65536); Again := True; end;
     68: begin Ok := DoPlatUp(Ln, 0); Again := True; end;
     69, 132: begin Ok := DoFloor(Ln, DEST_NEXT, 1, FLOORSPEED * (1 + 3 * Ord(Spec = 132)), False); Again := True; end;
-    70: begin Ok := DoFloor(Ln, DEST_HIGHEST, -1, FLOORSPEED * 4, False); Again := True; end;
+    70: begin Ok := DoFloor(Ln, DEST_TURBO, -1, FLOORSPEED * 4, False); Again := True; end;
     43: begin Ok := DoCrusher(Ln, CEIL_LOWERTOFLOOR); Again := True; end;
     138: begin Ok := LightOn(Ln, 255); Again := True; end;
     139: begin Ok := LightOn(Ln, 35); Again := True; end;
@@ -1587,7 +1593,7 @@ begin
     25: begin DoCrusher(Ln, CEIL_CRUSHANDRAISE); Once := 1; end;
     30: begin RaiseTexture(Ln); Once := 1; end;
     35: begin LightOn(Ln, 35); Once := 1; end;
-    36: begin DoFloor(Ln, DEST_HIGHEST, -1, FLOORSPEED * 4, False); Once := 1; end;
+    36: begin DoFloor(Ln, DEST_TURBO, -1, FLOORSPEED * 4, False); Once := 1; end;
     37: begin LowerChange(Ln); Once := 1; end;
     38: begin DoFloor(Ln, DEST_LOWEST, -1, 0, False); Once := 1; end;
     39: begin Teleport(Ln, Side); Once := 1; end;
@@ -1633,7 +1639,7 @@ begin
     95: DoPlatUp(Ln, 0);
     96: RaiseTexture(Ln);
     97: Teleport(Ln, Side);
-    98: DoFloor(Ln, DEST_HIGHEST, -1, FLOORSPEED * 4, False);
+    98: DoFloor(Ln, DEST_TURBO, -1, FLOORSPEED * 4, False);
     105: DoDoor(Ln, VLD_BLAZERAISE, False);
     106: DoDoor(Ln, VLD_BLAZEOPEN, False);
     107: DoDoor(Ln, VLD_BLAZECLOSE, False);
@@ -1644,9 +1650,42 @@ begin
     Ln.Special := 0;
 end;
 
-procedure TSpecials.MonsterUse(Ln: TLine);
+function TSpecials.MonsterUse(Ln: TLine): Boolean;
+var
+  Door: TVerticalDoor;
 begin
-  UseSpecial(Ln, 0);
+  Result := False;
+  if (Ln = nil) or (Ln.Special = 0) then
+    Exit;
+  // P_UseSpecialLine: a monster only opens ordinary DR doors, never a secret.
+  if ((Ln.Flags and 32) <> 0) or
+    ((Ln.Special <> 1) and (Ln.Special <> 32) and (Ln.Special <> 33) and (Ln.Special <> 34)) then
+    Exit;
+  // A locked manual door stays shut. The use still succeeds, so the chase
+  // drops this direction instead of walking around the door.
+  if (Ln.Special = 32) or (Ln.Special = 33) or (Ln.Special = 34) then
+  begin
+    Result := True;
+    Exit;
+  end;
+  if (Ln.Side1 <> nil) and (Ln.Side1.Sector <> nil) and
+    (Ln.Side1.Sector.SpecialData is TVerticalDoor) then
+  begin
+    Door := TVerticalDoor(Ln.Side1.Sector.SpecialData);
+    if Door.Direction = -1 then
+      Door.Direction := 1;
+    Result := True;
+    Exit;
+  end;
+  ManualDoor(Ln);
+  Result := True;
+end;
+
+procedure TSpecials.MonsterCross(Ln: TLine);
+begin
+  if (Ln = nil) or ((Ln.Special <> 4) and (Ln.Special <> 10) and (Ln.Special <> 88)) then
+    Exit;
+  CrossSpecial(Ln, 0);
 end;
 
 procedure TSpecials.Shoot(Ln: TLine);
@@ -1700,6 +1739,29 @@ begin
   end;
 end;
 
+function SpecialInReach(World: TWorld; PlayerZ, Ix, Iy: Integer; Th: TMapThing): Boolean;
+var
+  Sub: TSubsector;
+  Iz, Dz: Integer;
+begin
+  // P_TouchSpecialThing: an item more than 8 units below, or above the
+  // player's head, stays where it is until the player changes height.
+  Result := False;
+  if (Th = nil) or (World = nil) then
+    Exit;
+  if Th.HasZ then
+    Iz := Th.Z
+  else
+  begin
+    Sub := World.PointInSubsector(Ix, Iy);
+    if (Sub = nil) or (Sub.Sector = nil) then
+      Exit;
+    Iz := Sub.Sector.FloorHeight;
+  end;
+  Dz := Iz - PlayerZ;
+  Result := (Dz <= 56 * 65536) and (Dz >= -8 * 65536);
+end;
+
 procedure TSpecials.TouchKeys;
 var
   I, Px, Py, Card: Integer;
@@ -1708,12 +1770,10 @@ var
 begin
   if FPlayer = nil then
     Exit;
-  Px := SHar32(FPlayer.X, 16);
-  Py := SHar32(FPlayer.Y, 16);
   for I := 0 to FWorld.ThingCount - 1 do
   begin
     Th := FWorld.ThingAt(I);
-    if not FPlayer.Accepts(Th.Options) then
+    if (Th = nil) or not FPlayer.Accepts(Th.Options) then
       Continue;
     Card := -1;
     Name := '';
@@ -1727,7 +1787,12 @@ begin
     end;
     if Card < 0 then
       Continue;
-    if (Abs(Th.X - Px) >= 36) or (Abs(Th.Y - Py) >= 36) then
+    Px := AsI32(Int64(Th.X) * 65536 + Th.XFrac);
+    Py := AsI32(Int64(Th.Y) * 65536 + Th.YFrac);
+    if (Abs(Int64(Px) - FPlayer.X) >= Int64(36 * 65536)) or
+      (Abs(Int64(Py) - FPlayer.Y) >= Int64(36 * 65536)) then
+      Continue;
+    if not SpecialInReach(FWorld, FPlayer.TouchZ, Px, Py, Th) then
       Continue;
     FPlayer.Cards[Card] := True;
     Th.ThingType := 0;
@@ -1756,14 +1821,21 @@ var
 begin
   if FPlayer = nil then
     Exit;
-  Px := SHar32(FPlayer.X, 16);
-  Py := SHar32(FPlayer.Y, 16);
+  Px := 0;
+  Py := 0;
   for I := 0 to FWorld.ThingCount - 1 do
   begin
     Th := FWorld.ThingAt(I);
-    if (Th.FrameUse = -2) or not FPlayer.Accepts(Th.Options) then
+    if (Th = nil) or (Th.FrameUse = -2) or not FPlayer.Accepts(Th.Options) then
       Continue;
-    if (Abs(Th.X - Px) >= 36) or (Abs(Th.Y - Py) >= 36) then
+    // Caixa em ponto fixo, igual ao P_CheckPosition: raio do item + raio do jogador.
+    // X do item e a parte inteira; a fracao entra, senao a escopeta largada fica longe.
+    Px := AsI32(Int64(Th.X) * 65536 + Th.XFrac);
+    Py := AsI32(Int64(Th.Y) * 65536 + Th.YFrac);
+    if (Abs(Int64(Px) - FPlayer.X) >= Int64(20 * 65536 + 16 * 65536)) or
+      (Abs(Int64(Py) - FPlayer.Y) >= Int64(20 * 65536 + 16 * 65536)) then
+      Continue;
+    if not SpecialInReach(FWorld, FPlayer.TouchZ, Px, Py, Th) then
       Continue;
     Take := True;
     Snd := 'itemup';
@@ -1917,7 +1989,11 @@ begin
       2003:
         begin
           FPlayer.Owned[4] := True;
-          Give(FPlayer.Rockets, FPlayer.MaxRocket, 1);
+          // Placed launcher is two clips. A dropped one is a single clip.
+          if (Th.ActorFlags and $20000) <> 0 then
+            Give(FPlayer.Rockets, FPlayer.MaxRocket, 1)
+          else
+            Give(FPlayer.Rockets, FPlayer.MaxRocket, 2);
           FPlayer.SelectWeapon(4);
           Msg := 'pegou o lancador';
           Snd := 'wpnup';
@@ -1974,36 +2050,82 @@ begin
   end;
 end;
 
+function DivlineSide(X, Y, Lx, Ly, Ldx, Ldy: Integer): Integer;
+var
+  Dx, Dy, Left, Right: Integer;
+begin
+  // P_PointOnDivlineSide. The use ray and a walk both stay in fixed point.
+  // Truncating to map units pulled the ray end onto a door the trace misses.
+  if Ldx = 0 then
+  begin
+    if X <= Lx then
+      Result := Ord(Ldy > 0)
+    else
+      Result := Ord(Ldy < 0);
+    Exit;
+  end;
+  if Ldy = 0 then
+  begin
+    if Y <= Ly then
+      Result := Ord(Ldx < 0)
+    else
+      Result := Ord(Ldx > 0);
+    Exit;
+  end;
+  Dx := AsI32(Int64(X) - Lx);
+  Dy := AsI32(Int64(Y) - Ly);
+  if ((Cardinal(Ldy) xor Cardinal(Ldx) xor Cardinal(Dx) xor Cardinal(Dy)) and $80000000) <> 0 then
+  begin
+    if ((Cardinal(Ldy) xor Cardinal(Dx)) and $80000000) <> 0 then
+      Result := 1
+    else
+      Result := 0;
+    Exit;
+  end;
+  Left := FixedMul(SHar32(Ldy, 8), SHar32(Dx, 8));
+  Right := FixedMul(SHar32(Dy, 8), SHar32(Ldx, 8));
+  if Right < Left then
+    Result := 0
+  else
+    Result := 1;
+end;
+
+function TraceFrac(TraceX, TraceY, TraceDx, TraceDy, LineX, LineY, LineDx, LineDy: Integer): Integer;
+var
+  Den, Num: Integer;
+begin
+  Den := AsI32(Int64(FixedMul(SHar32(LineDy, 8), TraceDx)) -
+    FixedMul(SHar32(LineDx, 8), TraceDy));
+  if Den = 0 then
+    Exit(0);
+  Num := AsI32(Int64(FixedMul(SHar32(AsI32(Int64(LineX) - TraceX), 8), LineDy)) +
+    FixedMul(SHar32(AsI32(Int64(TraceY) - LineY), 8), LineDx));
+  Result := FixedDiv(Num, Den);
+end;
+
 function TSpecials.HitLine(X1, Y1, X2, Y2: Integer; Ln: TLine; out Along: Integer): Boolean;
 var
-  Ax, Ay, Bx, By, Cx, Cy, Dx, Dy, Den, Tee, Uu: Int64;
+  Tdx, Tdy, S1, S2: Integer;
 begin
   Result := False;
   Along := 0;
   if (Ln = nil) or (Ln.V1 = nil) or (Ln.V2 = nil) then
     Exit;
-  Ax := SHar32(X1, 16);
-  Ay := SHar32(Y1, 16);
-  Bx := SHar32(X2, 16);
-  By := SHar32(Y2, 16);
-  Cx := SHar32(Ln.V1.X, 16);
-  Cy := SHar32(Ln.V1.Y, 16);
-  Dx := SHar32(Ln.V2.X, 16);
-  Dy := SHar32(Ln.V2.Y, 16);
-  Den := (Bx - Ax) * (Dy - Cy) - (By - Ay) * (Dx - Cx);
-  if Den = 0 then
+  Tdx := AsI32(Int64(X2) - X1);
+  Tdy := AsI32(Int64(Y2) - Y1);
+  if (Tdx = 0) and (Tdy = 0) then
     Exit;
-  Tee := (Cx - Ax) * (Dy - Cy) - (Cy - Ay) * (Dx - Cx);
-  Uu := (Cx - Ax) * (By - Ay) - (Cy - Ay) * (Bx - Ax);
-  if Den < 0 then
-  begin
-    Den := -Den;
-    Tee := -Tee;
-    Uu := -Uu;
-  end;
-  if (Tee < 0) or (Tee > Den) or (Uu < 0) or (Uu > Den) then
+  S1 := DivlineSide(Ln.V1.X, Ln.V1.Y, X1, Y1, Tdx, Tdy);
+  S2 := DivlineSide(Ln.V2.X, Ln.V2.Y, X1, Y1, Tdx, Tdy);
+  if S1 = S2 then
     Exit;
-  Along := Integer((Tee * 65536) div Den);
+  S1 := DivlineSide(X1, Y1, Ln.V1.X, Ln.V1.Y, Ln.Dx, Ln.Dy);
+  S2 := DivlineSide(X2, Y2, Ln.V1.X, Ln.V1.Y, Ln.Dx, Ln.Dy);
+  if S1 = S2 then
+    Exit;
+  Along := TraceFrac(X1, Y1, Tdx, Tdy, Ln.V1.X, Ln.V1.Y, Ln.Dx, Ln.Dy);
+  if (Along <= 0) or (Along >= 65536) then
+    Exit;
   Result := True;
 end;
 
@@ -2099,21 +2221,80 @@ end;
 
 procedure TSpecials.Cross(OldX, OldY: Integer);
 var
-  I, Along, Side: Integer;
+  I, Along, Side, L, R, B, T, P1, P2: Integer;
   Ln: TLine;
 begin
   if (FPlayer = nil) or (FWorld = nil) then
     Exit;
   if (OldX = FPlayer.X) and (OldY = FPlayer.Y) then
     Exit;
+  L := AsI32(Int64(FPlayer.X) - 16 * 65536);
+  R := AsI32(Int64(FPlayer.X) + 16 * 65536);
+  B := AsI32(Int64(FPlayer.Y) - 16 * 65536);
+  T := AsI32(Int64(FPlayer.Y) + 16 * 65536);
   for I := 0 to FWorld.LineCount - 1 do
   begin
     Ln := FWorld.LineAt(I);
     if (Ln = nil) or (Ln.Special = 0) then
       Continue;
-    if not HitLine(OldX, OldY, FPlayer.X, FPlayer.Y, Ln, Along) then
+    if HitLine(OldX, OldY, FPlayer.X, FPlayer.Y, Ln, Along) and
+      (Along > 0) and (Along < 65536) then
+    begin
+      Side := SideOf(OldX, OldY, Ln);
+      if Side <> SideOf(FPlayer.X, FPlayer.Y, Ln) then
+        CrossSpecial(Ln, Side);
       Continue;
-    if (Along <= 0) or (Along >= 65536) then
+    end;
+    // The centre can change side of a special the body already straddles
+    // without the centre segment meeting the finite line.
+    if (Ln.BackSector = nil) or ((Ln.Flags and 1) <> 0) then
+      Continue;
+    if (Ln.V1 = nil) or (R <= Ln.BBox[0]) or (L >= Ln.BBox[1]) or
+      (T <= Ln.BBox[2]) or (B >= Ln.BBox[3]) then
+      Continue;
+    if Ln.Dx = 0 then
+    begin
+      if R < Ln.V1.X then
+        P1 := 0
+      else
+        P1 := 1;
+      if L < Ln.V1.X then
+        P2 := 0
+      else
+        P2 := 1;
+      if Ln.Dy > 0 then
+      begin
+        P1 := P1 xor 1;
+        P2 := P2 xor 1;
+      end;
+    end
+    else if Ln.Dy = 0 then
+    begin
+      if T > Ln.V1.Y then
+        P1 := 0
+      else
+        P1 := 1;
+      if B > Ln.V1.Y then
+        P2 := 0
+      else
+        P2 := 1;
+      if Ln.Dx < 0 then
+      begin
+        P1 := P1 xor 1;
+        P2 := P2 xor 1;
+      end;
+    end
+    else if (Ln.Dy > 0) = (Ln.Dx > 0) then
+    begin
+      P1 := SideOf(L, T, Ln);
+      P2 := SideOf(R, B, Ln);
+    end
+    else
+    begin
+      P1 := SideOf(R, T, Ln);
+      P2 := SideOf(L, B, Ln);
+    end;
+    if P1 = P2 then
       Continue;
     Side := SideOf(OldX, OldY, Ln);
     if Side = SideOf(FPlayer.X, FPlayer.Y, Ln) then
@@ -2130,7 +2311,6 @@ var
   Side: TSide;
   Ln: TLine;
 begin
-  TickLights;
   for I := 0 to FScrolls.Count - 1 do
   begin
     Ln := TLine(FScrolls[I]);

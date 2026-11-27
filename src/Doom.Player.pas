@@ -26,6 +26,7 @@ type
     X: Integer;
     Y: Integer;
     Z: Integer;
+    TouchZ: Integer;
     Angle: Cardinal;
     ViewZ: Integer;
     LightBoost: Integer;
@@ -40,6 +41,7 @@ type
     Cards: array[0..5] of Boolean;
     ShotLine: TLine;
     Fired: Boolean;
+    WantExit: Boolean;
     Kills: Integer;
     Secrets: Integer;
     DamageCount: Integer;
@@ -56,6 +58,9 @@ type
     Weapon: Integer;
     Owned: array[0..6] of Boolean;
     function LevelTics: Integer;
+    function SyncMomX: Integer;
+    function SyncMomY: Integer;
+    function SyncFloor: Integer;
     function Message: string;
     function ShownAmmo: Integer;
     constructor Create;
@@ -64,12 +69,16 @@ type
     function StatusLine(const MapName: string): string;
     procedure Say(const Text: string);
     function ClipSector(World: TWorld; FloorH, CeilH: Integer): Boolean;
+    function NearSector(World: TWorld; Sec: TSector): Boolean;
     procedure Place(NX, NY, FloorH, CeilH: Integer; NewAngle: Cardinal);
     function Accepts(Options: Integer): Boolean;
     procedure SelectWeapon(Index: Integer);
-    procedure Strike(Th: TMapThing; Amount: Integer);
+    procedure SetDemoMove(Forward, Side, Turn: Integer; Fire: Boolean);
+    procedure ClearDemoMove;
+    procedure Strike(Th: TMapThing; Amount: Integer; OriginX: Integer = 0; OriginY: Integer = 0;
+      Attacker: TMapThing = nil; FromOrigin: Boolean = False; FromPlayer: Boolean = False);
     procedure Damage(Amount: Integer); overload;
-    procedure Damage(Amount, SrcX, SrcY: Integer); overload;
+    procedure Damage(Amount, SrcX, SrcY: Integer; Attacker: TMapThing = nil); overload;
   private
     FMomX: Integer;
     FMomY: Integer;
@@ -84,17 +93,29 @@ type
     FLevelTime: Integer;
     FTurnHeld: Integer;
     FRefire: Integer;
+    FCarryRefire: Boolean;
+    FHasAttacker: Boolean;
+    FAttacker: TMapThing;
+    FAttackX: Integer;
+    FAttackY: Integer;
     FShotNow: Boolean;
     FWeaponState: Integer;
     FWeaponStep: Integer;
     FWeaponTics: Integer;
+    FPending: Integer;
     FFlashTics: Integer;
     FMelee: Boolean;
-    FRnd: Cardinal;
+    FDemoMove: Boolean;
+    FDemoForward: Integer;
+    FDemoSide: Integer;
+    FDemoTurn: Integer;
+    FDemoFire: Boolean;
+    FPushing: Boolean;
     FMsg: string;
     FMsgTic: Integer;
     procedure ArmThings(World: TWorld);
     procedure Thrust(Ang: Cardinal; Move: Integer);
+    procedure DropWeapon;
     function CanOccupy(World: TWorld; NX, NY: Integer): Boolean;
     function LineSide(Px, Py: Integer; Ln: TLine): Integer;
     function BoxSide(L, R, B, T: Integer; Ln: TLine): Integer;
@@ -105,7 +126,7 @@ type
     procedure FollowFloor(World: TWorld);
     procedure ApplyZ;
     procedure SectorFit(World: TWorld; PX, PY: Integer; out FloorZ, CeilZ: Integer);
-    procedure Shoot(World: TWorld; Accurate: Boolean);
+    procedure Shoot(World: TWorld; Accurate: Boolean; AimSlope: Integer);
     procedure HurtThing(Th: TMapThing);
     procedure WeaponTick(Fire: Boolean);
     procedure EnterGunStep(Held: Boolean);
@@ -121,7 +142,7 @@ type
 implementation
 
 uses
-  System.SysUtils, Doom.Compat, Doom.Tables, Doom.Render, Doom.Sound;
+  System.SysUtils, Doom.Compat, Doom.Tables, Doom.Render, Doom.Sound, Doom.Rng, Doom.Attack, Doom.Enemy;
 
 const
   ANG90 = Cardinal($40000000);
@@ -142,6 +163,7 @@ const
   WS_UP = 0;
   WS_READY = 1;
   WS_ATK = 2;
+  WS_DOWN = 3;
   WEAPON_TOP = 32 * 65536;
   WEAPON_BOTTOM = 128 * 65536;
   FORWARDMOVE: array[0..1] of Integer = ($19, $32);
@@ -255,15 +277,14 @@ begin
   Dx := Abs(Dx);
   Dy := Abs(Dy);
   if Dx < Dy then
-    Result := Dy + Dx div 2
+    Result := Dx + Dy - (Dx shr 1)
   else
-    Result := Dx + Dy div 2;
+    Result := Dx + Dy - (Dy shr 1);
 end;
 
 constructor TPlayer.Create;
 begin
   inherited Create;
-  FRnd := 1;
   WeaponBody := 'PISGA0';
   WeaponFlash := '';
   Health := 100;
@@ -272,13 +293,27 @@ end;
 
 function TPlayer.RandByte: Integer;
 begin
-  FRnd := FRnd * 1664525 + 1013904223;
-  Result := Integer((FRnd shr 16) and 255);
+  Result := GameRandom;
 end;
 
 function TPlayer.LevelTics: Integer;
 begin
   Result := FLevelTime;
+end;
+
+function TPlayer.SyncMomX: Integer;
+begin
+  Result := FMomX;
+end;
+
+function TPlayer.SyncMomY: Integer;
+begin
+  Result := FMomY;
+end;
+
+function TPlayer.SyncFloor: Integer;
+begin
+  Result := FFloorZ;
 end;
 
 function TPlayer.Message: string;
@@ -393,6 +428,36 @@ begin
     (AsI32(Int64(Z) + PLAYER_HEIGHT) <= FCeilZ);
 end;
 
+function TPlayer.NearSector(World: TWorld; Sec: TSector): Boolean;
+var
+  Sub: TSubsector;
+  L, R, B, T, I: Integer;
+  Ln: TLine;
+begin
+  // The centre can already be in the next sector while the body still stands
+  // on the floor that is moving. The radius has to count.
+  Result := False;
+  if (World = nil) or (Sec = nil) then
+    Exit;
+  Sub := World.PointInSubsector(X, Y);
+  if (Sub <> nil) and (Sub.Sector = Sec) then
+    Exit(True);
+  L := AsI32(Int64(X) - PLAYER_RADIUS);
+  R := AsI32(Int64(X) + PLAYER_RADIUS);
+  B := AsI32(Int64(Y) - PLAYER_RADIUS);
+  T := AsI32(Int64(Y) + PLAYER_RADIUS);
+  for I := 0 to Sec.Lines.Count - 1 do
+  begin
+    Ln := Sec.Lines[I];
+    if (Ln = nil) or (Ln.V1 = nil) then
+      Continue;
+    if (R <= Ln.BBox[0]) or (L >= Ln.BBox[1]) or (T <= Ln.BBox[2]) or (B >= Ln.BBox[3]) then
+      Continue;
+    if BoxSide(L, R, B, T, Ln) = -1 then
+      Exit(True);
+  end;
+end;
+
 procedure TPlayer.Place(NX, NY, FloorH, CeilH: Integer; NewAngle: Cardinal);
 begin
   X := NX;
@@ -417,8 +482,10 @@ begin
   ApplyHit(Amount, 0, 0, False);
 end;
 
-procedure TPlayer.Damage(Amount, SrcX, SrcY: Integer);
+procedure TPlayer.Damage(Amount, SrcX, SrcY: Integer; Attacker: TMapThing);
 begin
+  if Attacker <> nil then
+    FAttacker := Attacker;
   ApplyHit(Amount, SrcX, SrcY, True);
 end;
 
@@ -431,11 +498,12 @@ begin
     Exit;
   if HasSrc and not NoClip then
   begin
+    FHasAttacker := True;
+    FAttackX := SrcX;
+    FAttackY := SrcY;
     Ang := AimAngle(SrcX, SrcY, X, Y);
-    if Amount > 80 then
-      Push := 80 * (65536 div 4)
-    else
-      Push := Amount * (65536 div 4);
+    // damage * (FRACUNIT/8) * 100 / mass. O jogador pesa 100.
+    Push := Amount * (65536 div 8);
     FMomX := AsI32(Int64(FMomX) + FixedMul(Push, FineCos(Ang)));
     FMomY := AsI32(Int64(FMomY) + FixedMul(Push, FineSin(Ang)));
   end;
@@ -461,12 +529,16 @@ begin
   if Health <= 0 then
   begin
     PlaySfx('pldeth');
+    // P_KillMobj jitters the death-frame tics for the player mobj too.
+    RandByte;
     if FViewHeight > 20 * 65536 then
       FViewHeight := 20 * 65536;
     ViewZ := AsI32(Int64(Z) + FViewHeight);
   end
   else
     PlaySfx('plpain');
+  if Health > 0 then
+    RandByte;
   DamageCount := DamageCount + Amount;
   if (Amount > 0) and (DamageCount < 24) then
     DamageCount := 24;
@@ -474,17 +546,31 @@ begin
     DamageCount := 100;
 end;
 
+procedure TPlayer.SetDemoMove(Forward, Side, Turn: Integer; Fire: Boolean);
+begin
+  FDemoMove := True;
+  FDemoForward := Forward;
+  FDemoSide := Side;
+  FDemoTurn := Turn;
+  FDemoFire := Fire;
+end;
+
+procedure TPlayer.ClearDemoMove;
+begin
+  FDemoMove := False;
+  FDemoForward := 0;
+  FDemoSide := 0;
+  FDemoTurn := 0;
+  FDemoFire := False;
+end;
+
 procedure TPlayer.SelectWeapon(Index: Integer);
 begin
   if (Health <= 0) or (Index < 0) or (Index > 6) or (not Owned[Index]) or (Index = Weapon) then
     Exit;
-  Weapon := Index;
-  FRefire := 0;
-  if FWeaponState <> WS_ATK then
-  begin
-    WeaponBody := GunName(0);
-    FWeaponState := WS_READY;
-  end;
+  // A troca espera a arma descer. O numero so muda quando ela chega embaixo.
+  FPending := Index;
+  FCarryRefire := False;
 end;
 
 function TPlayer.ShownAmmo: Integer;
@@ -614,6 +700,14 @@ begin
     Th := World.ThingAt(I);
     Th.Dead := False;
     Th.FrameUse := -1;
+    if ((Th.ThingType >= 1) and (Th.ThingType <= 4)) or (Th.ThingType = 11) or
+      not Accepts(Th.Options) then
+    begin
+      Th.Radius := 0;
+      Th.ActorFlags := 0;
+      Th.Health := 0;
+      Continue;
+    end;
     if not ThingInfo(Th.ThingType, Spr, Frame, Height, Flags, Radius, Hp) then
     begin
       Th.Radius := 0;
@@ -649,11 +743,13 @@ begin
   FRefire := 0;
   FShotNow := False;
   FWeaponState := WS_UP;
+  FPending := -1;
   FWeaponStep := 0;
   FWeaponTics := 0;
   FFlashTics := 0;
   Health := 100;
   Ammo := 50;
+  WantExit := False;
   Shells := 0;
   Rockets := 0;
   Cells := 0;
@@ -881,7 +977,7 @@ begin
   for I := 0 to World.ThingCount - 1 do
   begin
     Th := World.ThingAt(I);
-    if Th.Dead or ((Th.ActorFlags and MF_SOLID) = 0) then
+    if (Th.ActorFlags and MF_SOLID) = 0 then
       Continue;
     if (Th.ThingType <= 4) or (Th.ThingType = 11) then
       Continue;
@@ -889,8 +985,8 @@ begin
       Continue;
     if (Th.Options and 16) <> 0 then
       Continue;
-    Tx := Int64(Th.X) * 65536;
-    Ty := Int64(Th.Y) * 65536;
+    Tx := Int64(Th.X) * 65536 + Th.XFrac;
+    Ty := Int64(Th.Y) * 65536 + Th.YFrac;
     Reach := Int64(Th.Radius) + PLAYER_RADIUS;
     if (Abs(Tx - NX) >= Reach) or (Abs(Ty - NY) >= Reach) then
       Continue;
@@ -944,7 +1040,7 @@ end;
 
 procedure TPlayer.Slide(World: TWorld; StepX, StepY: Integer);
 var
-  HitCount, Along, Best, Side, Mx, My, Frac, Remain, NX, NY: Integer;
+  HitCount, Best, Side, Mx, My, RayX, RayY, Frac, Remain, NX, NY: Integer;
   LeadX, LeadY, TrailX, TrailY, OpenTop, OpenBot: Integer;
   Ln, Hit: TLine;
   LineAng, MoveAng, Delta: Cardinal;
@@ -973,25 +1069,125 @@ var
     else if OpenTop - Z < PLAYER_HEIGHT then
       Result := True
     else if OpenBot - Z > MAXSTEP then
-      Result := True
-    else if (Line.Flags and ML_BLOCKING) <> 0 then
       Result := True;
+  end;
+
+  function DivSide(Px, Py, Lx, Ly, Ldx, Ldy: Integer): Integer;
+  var
+    Dx, Dy, Left, Right: Integer;
+    Bits: Cardinal;
+  begin
+    if Ldx = 0 then
+    begin
+      if Px <= Lx then
+        Result := Ord(Ldy > 0)
+      else
+        Result := Ord(Ldy < 0);
+      Exit;
+    end;
+    if Ldy = 0 then
+    begin
+      if Py <= Ly then
+        Result := Ord(Ldx < 0)
+      else
+        Result := Ord(Ldx > 0);
+      Exit;
+    end;
+    Dx := AsI32(Int64(Px) - Lx);
+    Dy := AsI32(Int64(Py) - Ly);
+    Bits := AsU32(Ldy) xor AsU32(Ldx) xor AsU32(Dx) xor AsU32(Dy);
+    if (Bits and $80000000) <> 0 then
+    begin
+      if ((AsU32(Ldy) xor AsU32(Dx)) and $80000000) <> 0 then
+        Result := 1
+      else
+        Result := 0;
+      Exit;
+    end;
+    Left := FixedMul(SHar32(Ldy, 8), SHar32(Dx, 8));
+    Right := FixedMul(SHar32(Dy, 8), SHar32(Ldx, 8));
+    if Right < Left then
+      Result := 0
+    else
+      Result := 1;
+  end;
+
+  function CrossFrac(X1, Y1: Integer; Line: TLine; CheckSegment: Boolean): Integer;
+  var
+    X2, Y2, Den, Num, S1, S2, Big, Along, Hx, Hy: Integer;
+  begin
+    Result := -1;
+    if (Line = nil) or (Line.V1 = nil) or (Line.V2 = nil) then
+      Exit;
+    X2 := AsI32(Int64(X1) + RayX);
+    Y2 := AsI32(Int64(Y1) + RayY);
+    Big := 16 * 65536;
+    if (RayX > Big) or (RayY > Big) or (RayX < -Big) or (RayY < -Big) then
+    begin
+      S1 := DivSide(Line.V1.X, Line.V1.Y, X1, Y1, RayX, RayY);
+      S2 := DivSide(Line.V2.X, Line.V2.Y, X1, Y1, RayX, RayY);
+    end
+    else
+    begin
+      S1 := LineSide(X1, Y1, Line);
+      S2 := LineSide(X2, Y2, Line);
+    end;
+    if S1 = S2 then
+      Exit;
+    Den := AsI32(Int64(FixedMul(SHar32(Line.Dy, 8), RayX)) - FixedMul(SHar32(Line.Dx, 8), RayY));
+    // Parallel in the >>8 intercept is a hit at the start of the ray.
+    if Den = 0 then
+    begin
+      Result := 0;
+      Exit;
+    end;
+    Num := AsI32(Int64(FixedMul(SHar32(AsI32(Int64(Line.V1.X) - X1), 8), Line.Dy)) +
+      FixedMul(SHar32(AsI32(Int64(Y1) - Line.V1.Y), 8), Line.Dx));
+    Result := FixedDiv(Num, Den);
+    if (Result < 0) or (Result > 65536) then
+    begin
+      Result := -1;
+      Exit;
+    end;
+    if not CheckSegment then
+      Exit;
+    // No blockmap: a far wall's infinite line can cross the ray. Keep the
+    // hit only when it lands on the wall segment itself.
+    Hx := AsI32(Int64(X1) + FixedMul(RayX, Result));
+    Hy := AsI32(Int64(Y1) + FixedMul(RayY, Result));
+    if Abs(Line.Dx) >= Abs(Line.Dy) then
+    begin
+      if Line.Dx = 0 then
+      begin
+        Result := -1;
+        Exit;
+      end;
+      Along := FixedDiv(AsI32(Int64(Hx) - Line.V1.X), Line.Dx);
+    end
+    else
+      Along := FixedDiv(AsI32(Int64(Hy) - Line.V1.Y), Line.Dy);
+    if (Along < -16) or (Along > 65536 + 16) then
+      Result := -1;
   end;
 
   procedure TraceCorner(X1, Y1: Integer);
   var
-    N: Integer;
+    N, Fr, X2, Y2: Integer;
   begin
-    for N := 0 to World.LineCount - 1 do
+    X2 := AsI32(Int64(X1) + Mx);
+    Y2 := AsI32(Int64(Y1) + My);
+    World.CollectTraceLines(X1, Y1, X2, Y2);
+    RayX := AsI32(Int64(X2) - X1);
+    RayY := AsI32(Int64(Y2) - Y1);
+    for N := 0 to World.TraceLineCount - 1 do
     begin
-      Ln := World.LineAt(N);
-      if not SegHit(X1, Y1, AsI32(Int64(X1) + Mx), AsI32(Int64(Y1) + My), Ln, Along) then
+      Ln := World.TraceLineAt(N);
+      Fr := CrossFrac(X1, Y1, Ln, not World.TraceUsesBlockmap);
+      if (Fr < 0) or (Fr > 65536) or not SlideBlocks(Ln) then
         Continue;
-      if (Along < 0) or (Along > 65536) or not SlideBlocks(Ln) then
-        Continue;
-      if Along < Best then
+      if Fr < Best then
       begin
-        Best := Along;
+        Best := Fr;
         Hit := Ln;
       end;
     end;
@@ -1117,20 +1313,20 @@ begin
   Half := MAXMOVE div 2;
   while (LeftX <> 0) or (LeftY <> 0) do
   begin
-    if LeftX > Half then
-      StepX := Half
-    else if LeftX < -Half then
-      StepX := -Half
+    if (LeftX > Half) or (LeftY > Half) then
+    begin
+      StepX := LeftX div 2;
+      StepY := LeftY div 2;
+      LeftX := StepX;
+      LeftY := StepY;
+    end
     else
+    begin
       StepX := LeftX;
-    if LeftY > Half then
-      StepY := Half
-    else if LeftY < -Half then
-      StepY := -Half
-    else
       StepY := LeftY;
-    LeftX := LeftX - StepX;
-    LeftY := LeftY - StepY;
+      LeftX := 0;
+      LeftY := 0;
+    end;
     NX := AsI32(Int64(X) + StepX);
     NY := AsI32(Int64(Y) + StepY);
     if CanOccupy(World, NX, NY) then
@@ -1140,13 +1336,14 @@ begin
     end
     else
     begin
-      Slide(World, StepX, StepY);
+      Slide(World, FMomX, FMomY);
       Break;
     end;
   end;
   if Z > FFloorZ then
     Exit;
-  if (Abs(FMomX) < STOPSPEED) and (Abs(FMomY) < STOPSPEED) then
+  // Holding a move key keeps friction on a slow slide. Letting go stops it.
+  if (Abs(FMomX) < STOPSPEED) and (Abs(FMomY) < STOPSPEED) and not FPushing then
   begin
     FMomX := 0;
     FMomY := 0;
@@ -1206,16 +1403,55 @@ end;
 
 procedure TPlayer.HurtThing(Th: TMapThing);
 begin
-  Strike(Th, 5 * (RandByte mod 3 + 1));
+  Strike(Th, 5 * (RandByte mod 3 + 1), 0, 0, nil, False, True);
 end;
 
-procedure TPlayer.Strike(Th: TMapThing; Amount: Integer);
+procedure TPlayer.Strike(Th: TMapThing; Amount, OriginX, OriginY: Integer; Attacker: TMapThing;
+  FromOrigin: Boolean; FromPlayer: Boolean);
 var
   SprName: string;
-  SprFrame, SprH, SprFlags, SprRad, SprHp: Integer;
+  SprFrame, SprH, SprFlags, SprRad, SprHp, Push, Tx, Ty, SrcZ, TgtZ: Integer;
+  Ang: Cardinal;
 begin
   if (Th = nil) or (Amount <= 0) then
     Exit;
+  if (Th.ActorFlags and $1000) = 0 then
+  begin
+    Tx := AsI32(Int64(Th.X) * 65536 + Th.XFrac);
+    Ty := AsI32(Int64(Th.Y) * 65536 + Th.YFrac);
+    if FromOrigin or (Attacker <> nil) then
+      Ang := AimAngle(OriginX, OriginY, Tx, Ty)
+    else
+      Ang := AimAngle(X, Y, Tx, Ty);
+    Push := Integer((Int64(Amount) * (65536 div 8) * 100) div MassOf(Th.ThingType));
+    // A killing shot from more than 64 units below can throw the body the other way.
+    if Attacker <> nil then
+    begin
+      if LiveEnemies <> nil then
+        SrcZ := LiveEnemies.FloorZ(Attacker)
+      else
+        SrcZ := Attacker.Z;
+    end
+    else
+      SrcZ := Z;
+    if LiveEnemies <> nil then
+      TgtZ := LiveEnemies.FloorZ(Th)
+    else if Th.HasZ then
+      TgtZ := Th.Z
+    else
+      TgtZ := 0;
+    if (not FromOrigin) and (Th.Health > 0) and (Amount < 40) and (Amount > Th.Health) and
+      (AsI32(Int64(TgtZ) - SrcZ) > 64 * 65536) then
+    begin
+      if (RandByte and 1) <> 0 then
+      begin
+        Ang := AsU32(Int64(Ang) + 2147483648);
+        Push := Push * 4;
+      end;
+    end;
+    Th.MomX := AsI32(Int64(Th.MomX) + FixedMul(Push, FineCos(Ang)));
+    Th.MomY := AsI32(Int64(Th.MomY) + FixedMul(Push, FineSin(Ang)));
+  end;
   if Th.Health > 0 then
     Dec(Th.Health, Amount);
   if Th.Health > 0 then
@@ -1224,13 +1460,26 @@ begin
       3004, 9, 84, 3001: PlaySfxAt('popain', AsI32(Int64(Th.X) * 65536), AsI32(Int64(Th.Y) * 65536), X, Y);
       3002, 58, 3003: PlaySfxAt('dmpain', AsI32(Int64(Th.X) * 65536), AsI32(Int64(Th.Y) * 65536), X, Y);
     end;
-    if Th.Ai = 1 then
+    // P_DamageMobj keeps the current target while threshold is running.
+    // A player hit with a clear threshold locks onto the player. A monster
+    // hit with a clear threshold takes over, then holds for 100 chase steps.
+    if FromPlayer then
     begin
-      Th.Ai := 2;
-      Th.MoveDir := 8;
-      Th.MoveCount := 0;
-      Th.FrameUse := 0;
+      if Th.Threshold = 0 then
+      begin
+        Th.Target := nil;
+        Th.Threshold := 100;
+      end;
+    end
+    else if (Attacker <> nil) and (Attacker <> Th) and (Th.Threshold = 0) then
+    begin
+      // A monster hit with a clear threshold takes the target, even when
+      // the monster was already chasing someone else.
+      Th.Target := Attacker;
+      Th.Threshold := 100;
     end;
+    if LiveEnemies <> nil then
+      LiveEnemies.ApplyPain(Th);
     Exit;
   end;
   if not Th.Dead then
@@ -1243,9 +1492,13 @@ begin
   end;
   if Th.Dead then
     Exit;
-  Th.Health := 0;
   Th.Dead := True;
-  Th.ActorFlags := Th.ActorFlags and not MF_SOLID;
+  Th.Ai := 0;
+  if LiveEnemies <> nil then
+  begin
+    LiveEnemies.ApplyDeath(Th);
+    Exit;
+  end;
   Th.Ai := 6;
   case Th.ThingType of
     3004, 9, 84:
@@ -1285,14 +1538,13 @@ begin
     end;
   end;
   case Th.ThingType of
-    3004, 84:
+    3004, 9, 65, 84:
       case RandByte mod 3 of
         0: PlaySfxAt('podth1', AsI32(Int64(Th.X) * 65536), AsI32(Int64(Th.Y) * 65536), X, Y);
         1: PlaySfxAt('podth2', AsI32(Int64(Th.X) * 65536), AsI32(Int64(Th.Y) * 65536), X, Y);
       else
         PlaySfxAt('podth3', AsI32(Int64(Th.X) * 65536), AsI32(Int64(Th.Y) * 65536), X, Y);
       end;
-    9: PlaySfxAt('podth2', AsI32(Int64(Th.X) * 65536), AsI32(Int64(Th.Y) * 65536), X, Y);
     3001:
       if RandByte mod 2 = 0 then
         PlaySfxAt('bgdth1', AsI32(Int64(Th.X) * 65536), AsI32(Int64(Th.Y) * 65536), X, Y)
@@ -1303,92 +1555,58 @@ begin
   end;
 end;
 
-procedure TPlayer.Shoot(World: TWorld; Accurate: Boolean);
+function SkyPuffSkip(Ln: TLine; HitZ: Integer): Boolean;
+begin
+  Result := False;
+  if (Ln = nil) or (Ln.FrontSector = nil) then
+    Exit;
+  if Ln.FrontSector.CeilingPic <> 'F_SKY1' then
+    Exit;
+  if HitZ > Ln.FrontSector.CeilingHeight then
+    Exit(True);
+  if (Ln.BackSector <> nil) and (Ln.BackSector.CeilingPic = 'F_SKY1') then
+    Result := True;
+end;
+
+procedure TPlayer.Shoot(World: TWorld; Accurate: Boolean; AimSlope: Integer);
 var
   Ang: Cardinal;
-  ShotX, ShotY, ShootZ, I, Along, BestWall, BestThing, Dist, Slope, Window, ThingZ: Integer;
-  Dx, Dy: Int64;
-  Ln, HitLn: TLine;
-  Th, HitTh: TMapThing;
-  Tx, Ty, Reach, Closest, Side: Int64;
-  Sub: TSubsector;
+  Dmg, StopZ: Integer;
+  Wall, StopLine: TLine;
+  Hit: TMapThing;
 begin
+  Dmg := 5 * ((RandByte mod 3) + 1);
   Ang := Angle;
   if not Accurate then
     Ang := AsU32(Int64(Angle) + Int64(RandByte - RandByte) * 262144);
-  ShotX := AsI32(Int64(X) + Int64(SHar32(MISSILERANGE, 16)) * FineCos(Ang));
-  ShotY := AsI32(Int64(Y) + Int64(SHar32(MISSILERANGE, 16)) * FineSin(Ang));
-  ShootZ := AsI32(Int64(Z) + (PLAYER_HEIGHT div 2) + 8 * 65536);
-  Window := (100 * 65536) div 160;
-  BestWall := 65536 + 1;
-  HitLn := nil;
-  for I := 0 to World.LineCount - 1 do
+  Hit := ShotThing(World, X, Y, Z, PLAYER_HEIGHT, Angle, Ang, MISSILERANGE, Wall, StopLine, StopZ, AimSlope);
+  if Hit <> nil then
   begin
-    Ln := World.LineAt(I);
-    if not SegHit(X, Y, ShotX, ShotY, Ln, Along) then
-      Continue;
-    if (Along < 0) or (Along >= BestWall) then
-      Continue;
-    Dist := FixedMul(MISSILERANGE, Along);
-    if not WallStops(Ln, ShootZ, 0, Dist) then
-      Continue;
-    BestWall := Along;
-    HitLn := Ln;
-  end;
-  BestThing := 65536 + 1;
-  HitTh := nil;
-  Dx := Int64(SHar32(ShotX, 16) - SHar32(X, 16));
-  Dy := Int64(SHar32(ShotY, 16) - SHar32(Y, 16));
-  if Dx * Dx + Dy * Dy = 0 then
-    Exit;
-  for I := 0 to World.ThingCount - 1 do
-  begin
-    Th := World.ThingAt(I);
-    if Th.Dead or ((Th.ActorFlags and MF_SHOOTABLE) = 0) or (Th.Health <= 0) then
-      Continue;
-    if (Th.ThingType <= 4) or (Th.ThingType = 11) then
-      Continue;
-    if (Th.Options and FSkillBit) = 0 then
-      Continue;
-    Closest := ((Int64(Th.X - SHar32(X, 16)) * Dx + Int64(Th.Y - SHar32(Y, 16)) * Dy) * 65536) div
-      (Dx * Dx + Dy * Dy);
-    if (Closest <= 0) or (Closest >= 65536) or (Closest >= BestThing) then
-      Continue;
-    Side := Th.X - (SHar32(X, 16) + (Closest * Dx) div 65536);
-    Reach := Th.Y - (SHar32(Y, 16) + (Closest * Dy) div 65536);
-    if Side * Side + Reach * Reach > Int64(SHar32(Th.Radius, 16)) * SHar32(Th.Radius, 16) then
-      Continue;
-    Dist := FixedMul(MISSILERANGE, Integer(Closest));
-    if Dist < 65536 then
-      Dist := 65536;
-    if FMelee and (Dist > 64 * 65536) then
-      Continue;
-    Tx := Int64(Th.X) * 65536;
-    Ty := Int64(Th.Y) * 65536;
-    Sub := World.PointInSubsector(AsI32(Tx), AsI32(Ty));
-    if (Sub = nil) or (Sub.Sector = nil) then
-      Continue;
-    if (Th.ActorFlags and 256) <> 0 then
-      ThingZ := AsI32(Int64(Sub.Sector.CeilingHeight) - Th.BodyHeight)
-    else
-      ThingZ := Sub.Sector.FloorHeight;
-    Slope := FixedDiv(AsI32(Int64(ThingZ) + (Th.BodyHeight div 2) - ShootZ), Dist);
-    if (Slope > Window) or (Slope < -Window) then
-    begin
-      if (ShootZ < ThingZ) or (ShootZ > ThingZ + Th.BodyHeight) then
-        Continue;
-      Slope := 0;
-    end;
-    if (Closest >= BestWall) and (HitLn <> nil) and
-      WallStops(HitLn, ShootZ, Slope, FixedMul(MISSILERANGE, BestWall)) then
-      Continue;
-    BestThing := Integer(Closest);
-    HitTh := Th;
-  end;
-  if HitTh <> nil then
-    HurtThing(HitTh)
+    // Sangue e puff gastam os mesmos quatro P_Random. Barril e sem sangue, mas o puff conta.
+    RandByte;
+    RandByte;
+    RandByte;
+    RandByte;
+    Strike(Hit, Dmg, 0, 0, nil, False, True);
+  end
   else
-    ShotLine := HitLn;
+  begin
+    ShotLine := Wall;
+    if (StopLine <> nil) and not SkyPuffSkip(StopLine, StopZ) then
+    begin
+      RandByte;
+      RandByte;
+      RandByte;
+      RandByte;
+    end;
+  end;
+end;
+
+function RefireFrame(Weapon, Step: Integer): Boolean;
+begin
+  Result := ((Weapon = 0) and (Step = 4)) or ((Weapon = 1) and (Step = 3)) or
+    ((Weapon = 2) and (Step = 8)) or ((Weapon = 5) and (Step = 1)) or
+    ((Weapon = 6) and (Step = 3));
 end;
 
 procedure TPlayer.EnterGunStep(Held: Boolean);
@@ -1404,26 +1622,83 @@ begin
   begin
     if FWeaponStep >= N then
     begin
+      if FPending >= 0 then
+      begin
+        DropWeapon;
+        Exit;
+      end;
       if Held and HasAmmo then
       begin
         FWeaponStep := 0;
         Continue;
       end;
+      if not HasAmmo then
+      begin
+        // The rocket and the chaingun put A_ReFire in a 0-tic state after the
+        // last frame, so the empty-gun switch happens when the sequence ends.
+        // A_ReFire already bumped refire; the fallback gun keeps it.
+        FCarryRefire := Held;
+        if Owned[5] and (Cells <> 0) then
+          FPending := 5
+        else if Owned[3] and (Ammo <> 0) then
+          FPending := 3
+        else if Owned[2] and (Shells <> 0) then
+          FPending := 2
+        else if Ammo <> 0 then
+          FPending := 1
+        else if Owned[4] and (Rockets <> 0) then
+          FPending := 4
+        else if Owned[6] and (Cells > 40) then
+          FPending := 6
+        else
+          FPending := 0;
+        DropWeapon;
+        Exit;
+      end;
       FWeaponState := WS_READY;
       WeaponBody := GunName(0);
       WeaponSy := WEAPON_TOP;
-      if not Held then
+        if not Held then
         FRefire := 0;
       Exit;
     end;
     St := GUN_ATK[W, FWeaponStep];
+    if (FPending < 0) and RefireFrame(W, FWeaponStep) then
+    begin
+      if Held and HasAmmo then
+      begin
+        FWeaponStep := 0;
+        Continue;
+      end;
+      if not HasAmmo then
+      begin
+        // A_ReFire with an empty gun: P_CheckAmmo, then lower, even if the button is up.
+        // The refire count stays, so the next gun's first shot is not accurate.
+        FCarryRefire := Held;
+        if Owned[5] and (Cells <> 0) then
+          FPending := 5
+        else if Owned[3] and (Ammo <> 0) then
+          FPending := 3
+        else if Owned[2] and (Shells <> 0) then
+          FPending := 2
+        else if Ammo <> 0 then
+          FPending := 1
+        else if Owned[4] and (Rockets <> 0) then
+          FPending := 4
+        else if Owned[6] and (Cells > 40) then
+          FPending := 6
+        else
+          FPending := 0;
+        DropWeapon;
+        Exit;
+      end;
+    end;
     if Held and (W = 5) and (FWeaponStep = 1) then
     begin
       FWeaponStep := 0;
       Continue;
     end;
     WeaponBody := St.Body;
-    WeaponSy := WEAPON_TOP;
     FWeaponTics := St.Tics;
     if St.FlashTics > 0 then
     begin
@@ -1432,6 +1707,8 @@ begin
     end;
     if St.Light > 0 then
       LightBoost := St.Light;
+    if FWeaponStep = 0 then
+      Fired := True;
     if St.DoFire and HasAmmo then
       FShotNow := True;
     if (W = 5) and St.DoFire then
@@ -1444,6 +1721,32 @@ begin
     end;
     Exit;
   end;
+end;
+
+procedure TPlayer.DropWeapon;
+begin
+  FWeaponState := WS_DOWN;
+  WeaponSy := AsI32(Int64(WeaponSy) + 6 * 65536);
+  if WeaponSy < WEAPON_BOTTOM then
+    Exit;
+  WeaponSy := WEAPON_BOTTOM;
+  if Health <= 0 then
+    Exit;
+  if FPending >= 0 then
+  begin
+    Weapon := FPending;
+    FPending := -1;
+    if not FCarryRefire then
+      FRefire := 0;
+    FCarryRefire := False;
+  end;
+  WeaponBody := GunName(0);
+  FWeaponState := WS_UP;
+  WeaponSy := AsI32(Int64(WeaponSy) - 6 * 65536);
+  if WeaponSy > WEAPON_TOP then
+    Exit;
+  WeaponSy := WEAPON_TOP;
+  FWeaponState := WS_READY;
 end;
 
 procedure TPlayer.WeaponTick(Fire: Boolean);
@@ -1476,16 +1779,24 @@ begin
     end;
   end;
   WantFire := Fire and (Health > 0) and HasAmmo;
+  if FWeaponState = WS_DOWN then
+  begin
+    DropWeapon;
+    Exit;
+  end;
   if FWeaponState = WS_UP then
   begin
     WeaponBody := GunName(0);
     WeaponSy := AsI32(Int64(WeaponSy) - 6 * 65536);
-    if WeaponSy <= WEAPON_TOP then
+    if WeaponSy > WEAPON_TOP then
+      Exit;
+    WeaponSy := WEAPON_TOP;
+    if FPending >= 0 then
     begin
-      WeaponSy := WEAPON_TOP;
-      FWeaponState := WS_READY;
+      DropWeapon;
+      Exit;
     end;
-    Exit;
+    FWeaponState := WS_READY;
   end;
   if FWeaponState = WS_ATK then
   begin
@@ -1494,11 +1805,15 @@ begin
     if FWeaponTics > 0 then
       Exit;
     Inc(FWeaponStep);
-    EnterGunStep(WantFire);
+    EnterGunStep(Fire and (Health > 0));
+    Exit;
+  end;
+  if FPending >= 0 then
+  begin
+    DropWeapon;
     Exit;
   end;
   WeaponBody := GunName(0);
-  WeaponSy := WEAPON_TOP;
   if WantFire and (((Weapon <> 4) and (Weapon <> 6)) or (FRefire = 0)) then
   begin
     FWeaponState := WS_ATK;
@@ -1511,12 +1826,15 @@ end;
 
 procedure TPlayer.Tick(World: TWorld; Up, Down, Left, Right, Fire, Run, Strafe, SideL, SideR: Boolean);
 var
-  Speed, TurnSpeed, BobAng, N, Pellets: Integer;
+  Speed, TurnSpeed, BobAng, N, Pellets, AimSlope, Ang5: Integer;
   Forward, Side, Turn: Integer;
   OnGround: Boolean;
   BobAdd: Integer;
+  Face, Delta: Cardinal;
 begin
   Inc(FLevelTime);
+  TouchZ := Z;
+  FPushing := False;
   if DamageCount > 0 then
     Dec(DamageCount);
   if BonusCount > 0 then
@@ -1530,6 +1848,25 @@ begin
     if FViewHeight < 6 * 65536 then
       FViewHeight := 6 * 65536;
     FDeltaView := 0;
+    // P_DeathThink uses the position from the end of the previous tic.
+    // The corpse slides afterwards, in the mobj thinker.
+    if FAttacker <> nil then
+    begin
+      Face := AimAngle(X, Y, AsI32(Int64(FAttacker.X) * 65536 + FAttacker.XFrac),
+        AsI32(Int64(FAttacker.Y) * 65536 + FAttacker.YFrac));
+      Delta := AsU32(Int64(Face) - Angle);
+      Ang5 := Integer(ANG90 div 18);
+      if (Delta < Cardinal(Ang5)) or (Delta > AsU32(-Int64(Ang5))) then
+        Angle := Face
+      else if Delta < $80000000 then
+        Angle := AsU32(Int64(Angle) + Ang5)
+      else
+        // int(angle - ANG90/18) drops the fraction, one unit past the floor.
+        Angle := AsU32(Int64(Angle) - Ang5 - 1);
+    end;
+    // A held demo key keeps friction on a slow corpse. Letting go stops it.
+    if FDemoMove then
+      FPushing := (FDemoForward <> 0) or (FDemoSide <> 0);
     if (FMomX <> 0) or (FMomY <> 0) then
       MoveXY(World);
     FollowFloor(World);
@@ -1544,45 +1881,103 @@ begin
     Speed := 1
   else
     Speed := 0;
-  if Left or Right then
-    Inc(FTurnHeld)
-  else
-    FTurnHeld := 0;
-  if FTurnHeld < 6 then
-    TurnSpeed := 2
-  else
-    TurnSpeed := Speed;
   Forward := 0;
   Side := 0;
   Turn := 0;
-  if Strafe then
+  if FDemoMove then
   begin
-    if Right then
-      Inc(Side, SIDEMOVE[Speed]);
-    if Left then
-      Dec(Side, SIDEMOVE[Speed]);
+    Forward := FDemoForward;
+    Side := FDemoSide;
+    Turn := FDemoTurn;
+    Fire := FDemoFire;
   end
   else
   begin
-    if Right then
-      Dec(Turn, ANGLETURN[TurnSpeed]);
-    if Left then
-      Inc(Turn, ANGLETURN[TurnSpeed]);
+    if Left or Right then
+      Inc(FTurnHeld)
+    else
+      FTurnHeld := 0;
+    if FTurnHeld < 6 then
+      TurnSpeed := 2
+    else
+      TurnSpeed := Speed;
+    if Strafe then
+    begin
+      if Right then
+        Inc(Side, SIDEMOVE[Speed]);
+      if Left then
+        Dec(Side, SIDEMOVE[Speed]);
+    end
+    else
+    begin
+      if Right then
+        Dec(Turn, ANGLETURN[TurnSpeed]);
+      if Left then
+        Inc(Turn, ANGLETURN[TurnSpeed]);
+    end;
+    if Up then
+      Inc(Forward, FORWARDMOVE[Speed]);
+    if Down then
+      Dec(Forward, FORWARDMOVE[Speed]);
+    if SideL then
+      Dec(Side, SIDEMOVE[Speed]);
+    if SideR then
+      Inc(Side, SIDEMOVE[Speed]);
   end;
-  if Up then
-    Inc(Forward, FORWARDMOVE[Speed]);
-  if Down then
-    Dec(Forward, FORWARDMOVE[Speed]);
-  if SideL then
-    Dec(Side, SIDEMOVE[Speed]);
-  if SideR then
-    Inc(Side, SIDEMOVE[Speed]);
   Angle := AsU32(Int64(Angle) + Int64(Turn) shl 16);
   OnGround := Z <= FFloorZ;
   if OnGround and (Forward <> 0) then
     Thrust(Angle, Forward * 2048);
   if OnGround and (Side <> 0) then
     Thrust(AsU32(Int64(Angle) - ANG90), Side * 2048);
+  // O impulso so muda a velocidade. A posicao anda depois, no thinker, entao o
+  // tiro deste tic sai de onde o jogador estava no inicio. O piso especial
+  // tambem vale para essa posicao, a do fim do tic anterior.
+  CheckSecret(World);
+  WeaponTick(Fire);
+  if FShotNow then
+  begin
+    FShotNow := False;
+    if HasAmmo then
+    begin
+      case Weapon of
+        2: Dec(Shells);
+        4: Dec(Rockets);
+        5, 6: Dec(Cells);
+        0: ;
+      else
+        Dec(Ammo);
+      end;
+      if Weapon = 4 then
+        Launch(World, 'MISL', 20, 20)
+      else if Weapon = 5 then
+        Launch(World, 'PLSS', 25, 5)
+      else
+      begin
+        Pellets := 1;
+        if Weapon = 2 then
+          Pellets := 7;
+        FMelee := Weapon = 0;
+        AimSlope := MissileSlope(World, X, Y, Z, PLAYER_HEIGHT, Angle);
+        for N := 1 to Pellets do
+          Shoot(World, (FRefire = 0) and (Weapon <> 0) and (Weapon <> 2), AimSlope);
+        FMelee := False;
+      end;
+      Fired := True;
+      case Weapon of
+        0: PlaySfx('punch');
+        2: PlaySfx('shotgn');
+        3: PlaySfx('pistol');
+        4: PlaySfx('rlaunc');
+        5: PlaySfx('plasma');
+        6: PlaySfx('bfg');
+      else
+        PlaySfx('pistol');
+      end;
+      Inc(FRefire);
+    end;
+  end;
+  FPushing := (Forward <> 0) or (Side <> 0);
   if (FMomX <> 0) or (FMomY <> 0) then
     MoveXY(World);
   FollowFloor(World);
@@ -1613,55 +2008,10 @@ begin
   ViewZ := AsI32(Int64(Z) + FViewHeight + BobAdd);
   if ViewZ > FCeilZ - 4 * 65536 then
     ViewZ := AsI32(Int64(FCeilZ) - 4 * 65536);
-  BobAng := (128 * FLevelTime) and 8191;
+  BobAng := (128 * (FLevelTime - 1)) and 8191;
   WeaponSx := AsI32(65536 + FixedMul(FBob, FineSin(Cardinal((BobAng + 2048) and 8191) shl 19)));
-  WeaponTick(Fire);
-  if FShotNow then
-  begin
-    FShotNow := False;
-    if HasAmmo then
-    begin
-      case Weapon of
-        2: Dec(Shells);
-        4: Dec(Rockets);
-        5, 6: Dec(Cells);
-        0: ;
-      else
-        Dec(Ammo);
-      end;
-      if Weapon = 4 then
-        Launch(World, 'MISL', 20, 20)
-      else if Weapon = 5 then
-        Launch(World, 'PLSS', 25, 5)
-      else
-      begin
-        Pellets := 1;
-        if Weapon = 2 then
-          Pellets := 7;
-        FMelee := Weapon = 0;
-        for N := 1 to Pellets do
-          Shoot(World, (FRefire = 0) and (Weapon <> 0) and (Weapon <> 2));
-        FMelee := False;
-      end;
-      Fired := True;
-      case Weapon of
-        0: PlaySfx('punch');
-        2: PlaySfx('shotgn');
-        3: PlaySfx('pistol');
-        4: PlaySfx('rlaunc');
-        5: PlaySfx('plasma');
-        6: PlaySfx('bfg');
-      else
-        PlaySfx('pistol');
-      end;
-      Inc(FRefire);
-    end;
-  end;
   if FWeaponState = WS_READY then
-    WeaponSy := AsI32(Int64(WEAPON_TOP) + FixedMul(FBob, FineSin(Cardinal((BobAng and 4095)) shl 19)))
-  else if FWeaponState = WS_ATK then
-    WeaponSy := WEAPON_TOP;
-  CheckSecret(World);
+    WeaponSy := AsI32(Int64(WEAPON_TOP) + FixedMul(FBob, FineSin(Cardinal((BobAng and 4095)) shl 19)));
 end;
 
 procedure TPlayer.CheckSecret(World: TWorld);
@@ -1679,68 +2029,36 @@ begin
     Sub.Sector.Special := 0;
     Exit;
   end;
-  if (FLevelTime and 31) <> 0 then
+  // Level time is already incremented for this think. The floor damage
+  // uses the tic number python still has, which is one behind.
+  if ((FLevelTime - 1) and 31) <> 0 then
     Exit;
   case Sub.Sector.Special of
     7: Damage(5);
     5: Damage(10);
     4, 16, 11: Damage(20);
+  else
+    Exit;
   end;
+  if (Sub.Sector.Special = 11) and (Health <= 10) then
+    WantExit := True;
 end;
 
 procedure TPlayer.Launch(World: TWorld; const Sprite: string; Speed, Dmg: Integer);
 var
-  Ball, Th: TMapThing;
-  Sub: TSubsector;
+  Ball: TMapThing;
   Ang: Cardinal;
-  I, Fx, Fy, Best, Fwd, Side, Rad, Slope, Sl, ShootZ, ThingZ, Window: Integer;
+  Fx, Fy, Slope: Integer;
+  Px, Py: Int64;
 begin
   if World = nil then
     Exit;
   Ang := Angle;
+  Slope := MissileAim(World, X, Y, Z, PLAYER_HEIGHT, Ang, Ang);
   Fx := FineCos(Ang);
   Fy := FineSin(Ang);
-  ShootZ := AsI32(Int64(Z) + 32 * 65536);
-  Window := (100 * 65536) div 160;
-  Best := 1024;
-  Slope := 0;
-  for I := 0 to World.ThingCount - 1 do
-  begin
-    Th := World.ThingAt(I);
-    if (Th = nil) or Th.Dead or (Th.Health <= 0) or ((Th.ActorFlags and MF_SHOOTABLE) = 0) then
-      Continue;
-    if (Th.ThingType <= 4) or (Th.ThingType = 11) or (Th.Ai = 4) then
-      Continue;
-    if (Th.Options and FSkillBit) = 0 then
-      Continue;
-    Fwd := Integer((Int64(Th.X - SHar32(X, 16)) * Fx + Int64(Th.Y - SHar32(Y, 16)) * Fy) div 65536);
-    if (Fwd < 32) or (Fwd >= Best) then
-      Continue;
-    Side := Integer((Int64(Th.Y - SHar32(Y, 16)) * Fx - Int64(Th.X - SHar32(X, 16)) * Fy) div 65536);
-    Rad := Th.Radius shr 16;
-    if Rad < 16 then
-      Rad := 20;
-    if Abs(Side) > Rad then
-      Continue;
-    Sub := World.PointInSubsector(AsI32(Int64(Th.X) * 65536), AsI32(Int64(Th.Y) * 65536));
-    if (Sub = nil) or (Sub.Sector = nil) then
-      Continue;
-    if (Th.ActorFlags and 256) <> 0 then
-      ThingZ := AsI32(Int64(Sub.Sector.CeilingHeight) - Th.BodyHeight)
-    else
-      ThingZ := Sub.Sector.FloorHeight;
-    if Th.BodyHeight > 65536 then
-      ThingZ := AsI32(Int64(ThingZ) + Th.BodyHeight div 2);
-    Sl := FixedDiv(AsI32(Int64(ThingZ) - ShootZ), Fwd * 65536);
-    if (Sl > Window) or (Sl < -Window) then
-      Continue;
-    Best := Fwd;
-    Slope := Sl;
-  end;
   Ball := TMapThing.Create;
   Ball.Angle := Integer((Int64(Ang) * 360) shr 32);
-  Ball.X := SHar32(X, 16) + Integer((Int64(Speed) * Fx) div 65536);
-  Ball.Y := SHar32(Y, 16) + Integer((Int64(Speed) * Fy) div 65536);
   Ball.ThingType := 0;
   Ball.Options := 7;
   Ball.SprName := Sprite;
@@ -1750,11 +2068,27 @@ begin
   Ball.HasZ := True;
   Ball.FromPlayer := True;
   Ball.MissileDmg := Dmg;
-  Ball.MomX := Integer((Int64(Speed) * Fx) div 65536);
-  Ball.MomY := Integer((Int64(Speed) * Fy) div 65536);
+  Ball.MomX := FixedMul(Speed * 65536, Fx);
+  Ball.MomY := FixedMul(Speed * 65536, Fy);
   Ball.MomZ := Integer(Int64(Speed) * Slope);
-  Ball.Z := AsI32(Int64(ShootZ) + Ball.MomZ div 2);
-  Ball.Radius := 8 * 65536;
+  // spawn_mobj draws lastlook, then P_CheckMissileSpawn draws the tic jitter.
+  Ball.LastLook := RandByte mod 4;
+  Ball.Tics := 1 - (RandByte and 3);
+  if Ball.Tics < 1 then
+    Ball.Tics := 1;
+  Px := Int64(X) + Ball.MomX div 2;
+  Py := Int64(Y) + Ball.MomY div 2;
+  Ball.X := Integer(Px div 65536);
+  Ball.Y := Integer(Py div 65536);
+  Ball.XFrac := Integer(Px - Int64(Ball.X) * 65536);
+  Ball.YFrac := Integer(Py - Int64(Ball.Y) * 65536);
+  Ball.Z := AsI32(Int64(Z) + 32 * 65536 + Ball.MomZ div 2);
+  if Sprite = 'MISL' then
+    Ball.Radius := 11 * 65536
+  else if Sprite = 'PLSS' then
+    Ball.Radius := 13 * 65536
+  else
+    Ball.Radius := 8 * 65536;
   World.AddThing(Ball);
 end;
 

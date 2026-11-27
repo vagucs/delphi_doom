@@ -51,6 +51,9 @@ type
     procedure PadDown(Sender: TObject; Button: TMouseButton; Shift: TShiftState; X, Y: Single);
     procedure PadUp(Sender: TObject; Button: TMouseButton; Shift: TShiftState; X, Y: Single);
     procedure GameTimerTimer(Sender: TObject);
+    procedure OpenSync(const Name: string);
+    procedure CloseSync;
+    procedure WriteSync;
   private
     FBmp: TBitmap;
     FWad: TWad;
@@ -62,6 +65,9 @@ type
     FPlayer: TPlayer;
     FSpecials: TSpecials;
     FEnemies: TEnemies;
+    FSync: TextFile;
+    FNear: TextFile;
+    FSyncOpen: Boolean;
     FUseEdge: Boolean;
     FUseDown: Boolean;
     FCarry: Boolean;
@@ -160,9 +166,17 @@ type
     FWarpMap: Integer;
     FSkillOn: Boolean;
     FSkillArg: Integer;
+    FDemo: TBytes;
+    FDemoP: Integer;
+    FDemoOn: Boolean;
+    FDemoSingle: Boolean;
+    FDemoUse: Boolean;
     procedure LoadTitle;
     procedure ShowPage(const Name: string);
     procedure AdvanceDemo;
+    function PlayDemo(const Name: string): Boolean;
+    function PullDemo: Boolean;
+    procedure EndDemo;
     procedure EnterLevel;
     procedure FinishLevel;
     procedure CountLevel;
@@ -213,7 +227,8 @@ var
 implementation
 
 uses
-  System.Math, System.StrUtils, System.IOUtils, System.Net.HttpClient, Doom.Compat, Doom.VVideo, Doom.Sound
+  System.Math, System.StrUtils, System.IOUtils, System.Net.HttpClient, Doom.Compat, Doom.VVideo, Doom.Sound,
+  Doom.Rng
   {$IFDEF MSWINDOWS}, Winapi.Windows{$ENDIF}
   {$IFDEF ANDROID}, Androidapi.Helpers, Androidapi.JNI.App, Androidapi.JNI.GraphicsContentViewText{$ENDIF};
 
@@ -1099,10 +1114,189 @@ begin
           FHost.Gamestate := GS_TITLE;
           ShowPage('TITLEPIC');
         end;
-    else
+    1:
+      if not PlayDemo('DEMO1') then
+        FAdvance := True;
+    3:
+      if not PlayDemo('DEMO2') then
+        FAdvance := True;
+  else
+    if not PlayDemo('DEMO3') then
       FAdvance := True;
     end;
   until not FAdvance;
+end;
+
+function TFormMain.PlayDemo(const Name: string): Boolean;
+var
+  Ver, Skill, Epi, MapN: Integer;
+begin
+  Result := False;
+  if (FWad = nil) or (FHost = nil) or (FWad.CheckNumForName(Name) < 0) then
+    Exit;
+  FDemo := FWad.CacheLumpName(Name);
+  if Length(FDemo) < 13 then
+    Exit;
+  FDemoP := 0;
+  Ver := FDemo[0];
+  if Ver > 4 then
+    Inc(FDemoP);
+  Skill := FDemo[FDemoP];
+  Inc(FDemoP);
+  Epi := FDemo[FDemoP];
+  Inc(FDemoP);
+  MapN := FDemo[FDemoP];
+  Inc(FDemoP);
+  Inc(FDemoP, 9);
+  if (Skill >= 0) and (Skill <= 4) then
+    FHost.Skill := Skill;
+  if Epi >= 1 then
+    FHost.Episode := Epi;
+  if MapN >= 1 then
+    FHost.MapN := MapN;
+  FCarry := False;
+  FDemoUse := False;
+  FDemoOn := True;
+  EnterLevel;
+  if FHost.Gamestate <> GS_LEVEL then
+  begin
+    FDemoOn := False;
+    Exit;
+  end;
+  if FPlayer <> nil then
+    FPlayer.ClearDemoMove;
+  OpenSync(Name);
+  Result := True;
+end;
+
+function TFormMain.PullDemo: Boolean;
+var
+  Fwd, Side, Turn, Buttons: Integer;
+begin
+  Result := False;
+  if (not FDemoOn) or (FDemoP + 4 > Length(FDemo)) or (FDemo[FDemoP] = $80) then
+    Exit;
+  Fwd := FDemo[FDemoP];
+  if Fwd >= 128 then
+    Fwd := Fwd - 256;
+  Inc(FDemoP);
+  Side := FDemo[FDemoP];
+  if Side >= 128 then
+    Side := Side - 256;
+  Inc(FDemoP);
+  Turn := FDemo[FDemoP] shl 8;
+  if Turn >= 32768 then
+    Turn := Turn - 65536;
+  Inc(FDemoP);
+  Buttons := FDemo[FDemoP];
+  Inc(FDemoP);
+  if FPlayer <> nil then
+  begin
+    FPlayer.SetDemoMove(Fwd, Side, Turn, (Buttons and 1) <> 0);
+    if (Buttons and 4) <> 0 then
+      FPlayer.SelectWeapon((Buttons shr 3) and 7);
+  end;
+  if ((Buttons and 2) <> 0) and not FDemoUse then
+    FUseEdge := True;
+  FDemoUse := (Buttons and 2) <> 0;
+  Result := True;
+end;
+
+procedure TFormMain.OpenSync(const Name: string);
+var
+  Dir, Base: string;
+begin
+  CloseSync;
+  Dir := ExtractFilePath(ParamStr(0));
+  Base := LowerCase(Name);
+  AssignFile(FSync, Dir + '_sync_' + Base + '.log');
+  Rewrite(FSync);
+  AssignFile(FNear, Dir + '_sync_' + Base + '_near.log');
+  Rewrite(FNear);
+  FSyncOpen := True;
+end;
+
+procedure TFormMain.CloseSync;
+begin
+  if not FSyncOpen then
+    Exit;
+  CloseFile(FSync);
+  CloseFile(FNear);
+  FSyncOpen := False;
+end;
+
+procedure TFormMain.WriteSync;
+var
+  I, N, Sx, Tic, Px, Py, Best, Dist, Mx, My, Hp, Ai, St, Kind: Integer;
+  Th: TMapThing;
+begin
+  if (not FSyncOpen) or (not FDemoOn) or (FPlayer = nil) or (FWorld = nil) then
+    Exit;
+  if (FPlayer.LevelTics <= 0) or (FPlayer.LevelTics > 5200) then
+    Exit;
+  Tic := FPlayer.LevelTics - 1;
+  Px := FPlayer.X div 65536;
+  Py := FPlayer.Y div 65536;
+  N := 0;
+  Sx := 0;
+  Best := MaxInt;
+  Kind := -1;
+  Mx := 0;
+  My := 0;
+  Hp := 0;
+  Ai := 0;
+  St := 0;
+  for I := 0 to FWorld.ThingCount - 1 do
+  begin
+    Th := FWorld.ThingAt(I);
+    if (Th = nil) or (Th.Health <= 0) or ((Th.ActorFlags and $400000) = 0) then
+      Continue;
+    Inc(N);
+    Inc(Sx, Th.X);
+    Dist := Abs(Th.X - Px);
+    if Abs(Th.Y - Py) > Dist then
+      Dist := Abs(Th.Y - Py);
+    if Dist < Best then
+    begin
+      Best := Dist;
+      Kind := Th.ThingType;
+      Mx := Th.X;
+      My := Th.Y;
+      Hp := Th.Health;
+      Ai := Th.Ai;
+      St := Th.State;
+    end;
+  end;
+  Writeln(FSync, Format('%d %d %d %d %d %d %d %d %d %d %d %d %d %d %d',
+    [Tic, FPlayer.Health, FPlayer.Armor, Px, Py, FPlayer.Z div 65536, FPlayer.SyncFloor div 65536,
+     FPlayer.SyncMomX, FPlayer.SyncMomY, Int64(FPlayer.Angle), N, Sx, GameRandomIndex,
+     FPlayer.Weapon, FPlayer.Rockets]));
+  Writeln(FNear, Format('%d %d %d %d %d %d %d %d', [Tic, Kind, Mx, My, Best, Hp, Ai, St]));
+  Flush(FSync);
+  Flush(FNear);
+end;
+
+procedure TFormMain.EndDemo;
+begin
+  CloseSync;
+  FDemoOn := False;
+  FDemoUse := False;
+  if FPlayer <> nil then
+    FPlayer.ClearDemoMove;
+  FWasLevel := False;
+  FHoldPage := False;
+  if FHost <> nil then
+    FHost.Gamestate := GS_TITLE;
+  if FDemoSingle then
+  begin
+    FDemoSingle := False;
+    FSequence := -1;
+    FAdvance := False;
+    FPageTic := 170;
+    ShowPage('TITLEPIC');
+  end
+  else
+    FAdvance := True;
 end;
 
 procedure TFormMain.EnterLevel;
@@ -1142,6 +1336,7 @@ begin
     end;
     FSpecials := TSpecials.Create(FWorld, FPlayer, FRes);
     FEnemies := TEnemies.Create(FWorld, FPlayer, FSpecials, FNoMonsters);
+    FSpecials.SpawnMap;
     CountLevel;
     if FStatus <> nil then
       FStatus.Reset;
@@ -1870,6 +2065,7 @@ end;
 
 procedure TFormMain.FormDestroy(Sender: TObject);
 begin
+  CloseSync;
   FInter.Free;
   FFinale.Free;
   FAuto.Free;
@@ -1985,6 +2181,13 @@ begin
   if (Key = vkReturn) and (ssAlt in Shift) then
   begin
     ToggleFull;
+    Key := 0;
+    KeyChar := #0;
+    Exit;
+  end;
+  if FDemoOn and (Key <> 0) then
+  begin
+    EndDemo;
     Key := 0;
     KeyChar := #0;
     Exit;
@@ -2132,9 +2335,30 @@ begin
     if (FHost.Gamestate = GS_LEVEL) and (FPlayer <> nil) and (FWorld <> nil) and
       ((FMenu = nil) or not FMenu.Active) then
     begin
+      if FDemoOn and not PullDemo then
+        EndDemo;
+      if FHost.Gamestate <> GS_LEVEL then
+      begin
+        Compose;
+        if FMenu <> nil then
+          FMenu.Draw(FFb);
+        PaintFrame;
+        Exit;
+      end;
       OldX := FPlayer.X;
       OldY := FPlayer.Y;
-      SyncHolds;
+      if not FDemoOn then
+        SyncHolds
+      else
+      begin
+        FHoldUp := False;
+        FHoldDown := False;
+        FHoldLeft := False;
+        FHoldRight := False;
+        FHoldFire := False;
+        FHoldSideL := False;
+        FHoldSideR := False;
+      end;
       if LayPad.Visible then
       begin
         FHoldRun := FRunLock;
@@ -2150,13 +2374,21 @@ begin
           FSpecials.Use;
         FSpecials.Cross(OldX, OldY);
         FSpecials.Shoot(FPlayer.ShotLine);
+      end;
+      if (FEnemies <> nil) and (FHost.Gamestate = GS_LEVEL) then
+        FEnemies.Tick(FPlayer.Fired);
+      if FSpecials <> nil then
+      begin
+        if FPlayer.WantExit then
+          FSpecials.ExitRequested := True;
+        FPlayer.WantExit := False;
         FSpecials.Tick;
         if FSpecials.ExitRequested then
           FinishLevel;
       end;
-      if (FEnemies <> nil) and (FHost.Gamestate = GS_LEVEL) then
-        FEnemies.Tick(FPlayer.Fired);
       FUseEdge := False;
+      if FDemoOn then
+        WriteSync;
       if FHost.Gamestate = GS_LEVEL then
         FHost.Notice := FPlayer.StatusLine(FWorld.MapName);
     end;

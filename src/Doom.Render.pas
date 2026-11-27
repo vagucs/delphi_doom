@@ -70,6 +70,21 @@ type
     FNewEnd: Integer;
     FBaseXScale: Integer;
     FBaseYScale: Integer;
+    FSpanStart: array[0..199] of Integer;
+    FCachedHeight: array[0..199] of Integer;
+    FCachedDistance: array[0..199] of Integer;
+    FCachedXStep: array[0..199] of Integer;
+    FCachedYStep: array[0..199] of Integer;
+    FPlaneHeight: Integer;
+    FPlaneLight: Integer;
+    FPlanePic: Integer;
+    FDsY: Integer;
+    FDsX1: Integer;
+    FDsX2: Integer;
+    FDsXFrac: Integer;
+    FDsYFrac: Integer;
+    FDsXStep: Integer;
+    FDsYStep: Integer;
     FCurSeg: TSeg;
     FFront: TSector;
     FBack: TSector;
@@ -121,11 +136,14 @@ type
     FCeilPlane: TObject;
     FSegs: TObjectList<TObject>;
     FSeen: TBytes;
+    FFuzzPos: Integer;
+    function FuzzColor(X, Y: Integer): Byte;
     procedure InitMapping;
     procedure InitLights;
     procedure InitSlopes;
     procedure ClearClip;
     procedure RenderNode(World: TWorld; BspNum: Integer);
+    function CheckBBox(Node: TNode; Child: Integer): Boolean;
     procedure RenderSubsector(World: TWorld; Num: Integer);
     procedure AddLine(Seg: TSeg);
     procedure ClipSolid(First, Last: Integer);
@@ -137,6 +155,11 @@ type
     procedure RenderMaskedRange(SegObj: TObject; X1, X2: Integer);
     procedure DrawMaskedSegs;
     procedure DrawPlanes;
+    function PlaneTop(Plane: TObject; X: Integer): Integer;
+    function PlaneBottom(Plane: TObject; X: Integer): Integer;
+    procedure MapPlane(Y, X1, X2: Integer);
+    procedure MakeSpans(X, T1, B1, T2, B2: Integer);
+    procedure DrawSpan;
     function FindPlane(Height, Pic, Light: Integer): TObject;
     function CheckPlane(Plane: TObject; Start, Stop: Integer): TObject;
     function PointToAngle(X, Y: Integer): Cardinal;
@@ -482,6 +505,7 @@ end;
 procedure TRenderer.SetupFrame(X, Y, Z: Integer; Angle: Cardinal);
 var
   Ang: Cardinal;
+  I: Integer;
 begin
   FViewX := X;
   FViewY := Y;
@@ -502,6 +526,8 @@ begin
     FBaseXScale := FixedDiv(FineSin(Cardinal((Ang + 2048) and 8191) shl 19), FCenterXFrac);
     FBaseYScale := -FixedDiv(FineSin(Ang shl 19), FCenterXFrac);
   end;
+  for I := 0 to SCREENHEIGHT - 1 do
+    FCachedHeight[I] := 0;
 end;
 
 function TRenderer.PointToAngle(X, Y: Integer): Cardinal;
@@ -715,7 +741,7 @@ begin
   FSegs.Clear;
   FFloorPlane := nil;
   FCeilPlane := nil;
-  N := World.SubsectorCount;
+  N := World.SectorCount;
   if Length(FSeen) <> N then
     SetLength(FSeen, N);
   for I := 0 to N - 1 do
@@ -746,7 +772,85 @@ begin
   Node := World.NodeAt(BspNum);
   Side := PointOnSide(FViewX, FViewY, Node);
   RenderNode(World, Node.Children[Side]);
-  RenderNode(World, Node.Children[Side xor 1]);
+  if CheckBBox(Node, Side xor 1) then
+    RenderNode(World, Node.Children[Side xor 1]);
+end;
+
+function TRenderer.CheckBBox(Node: TNode; Child: Integer): Boolean;
+const
+  COORD: array[0..11, 0..3] of Integer = (
+    (1, 3, 0, 2),
+    (1, 3, 0, 3),
+    (1, 2, 0, 3),
+    (0, 0, 0, 0),
+    (0, 3, 0, 2),
+    (0, 0, 0, 0),
+    (1, 2, 1, 3),
+    (0, 0, 0, 0),
+    (0, 3, 1, 2),
+    (0, 2, 1, 2),
+    (0, 2, 1, 3),
+    (0, 0, 0, 0)
+  );
+var
+  BoxX, BoxY, Pos, X1, Y1, X2, Y2, Sx1, Sx2, Start: Integer;
+  Angle1, Angle2, Span, TSpan: Cardinal;
+begin
+  Result := True;
+  if (Node = nil) or (Child < 0) or (Child > 1) then
+    Exit;
+  if FViewX <= Node.BBox[Child, 0] then
+    BoxX := 0
+  else if FViewX < Node.BBox[Child, 1] then
+    BoxX := 1
+  else
+    BoxX := 2;
+  if FViewY >= Node.BBox[Child, 3] then
+    BoxY := 0
+  else if FViewY > Node.BBox[Child, 2] then
+    BoxY := 1
+  else
+    BoxY := 2;
+  Pos := (BoxY shl 2) + BoxX;
+  if Pos = 5 then
+    Exit;
+  X1 := Node.BBox[Child, COORD[Pos, 0]];
+  Y1 := Node.BBox[Child, COORD[Pos, 1]];
+  X2 := Node.BBox[Child, COORD[Pos, 2]];
+  Y2 := Node.BBox[Child, COORD[Pos, 3]];
+  Angle1 := AsU32(Int64(PointToAngle(X1, Y1)) - FViewAngle);
+  Angle2 := AsU32(Int64(PointToAngle(X2, Y2)) - FViewAngle);
+  Span := AsU32(Int64(Angle1) - Angle2);
+  if Span >= ANG180 then
+    Exit;
+  TSpan := AsU32(Int64(Angle1) + FClipAngle);
+  if TSpan > AsU32(Int64(FClipAngle) * 2) then
+  begin
+    TSpan := AsU32(Int64(TSpan) - Int64(FClipAngle) * 2);
+    if TSpan >= Span then
+      Exit(False);
+    Angle1 := FClipAngle;
+  end;
+  TSpan := AsU32(Int64(FClipAngle) - Angle2);
+  if TSpan > AsU32(Int64(FClipAngle) * 2) then
+  begin
+    TSpan := AsU32(Int64(TSpan) - Int64(FClipAngle) * 2);
+    if TSpan >= Span then
+      Exit(False);
+    Angle2 := AsU32(-Int64(FClipAngle));
+  end;
+  Sx1 := FViewAngleToX[UShr32(AsU32(Int64(Angle1) + ANG90), 19) and 4095];
+  Sx2 := FViewAngleToX[UShr32(AsU32(Int64(Angle2) + ANG90), 19) and 4095];
+  if Sx1 = Sx2 then
+    Exit(False);
+  Dec(Sx2);
+  Start := 0;
+  while (Start < FNewEnd) and (FSolidLast[Start] < Sx2) do
+    Inc(Start);
+  if Start >= FNewEnd then
+    Exit;
+  if (Sx1 >= FSolidFirst[Start]) and (Sx2 <= FSolidLast[Start]) then
+    Result := False;
 end;
 
 procedure TRenderer.RenderSubsector(World: TWorld; Num: Integer);
@@ -756,11 +860,11 @@ var
 begin
   if (Num < 0) then
     Exit;
-  if Num < Length(FSeen) then
-    FSeen[Num] := 1;
   Sub := World.SubsectorAt(Num);
   if (Sub = nil) or (Sub.Sector = nil) then
     Exit;
+  if (Sub.Sector.Index >= 0) and (Sub.Sector.Index < Length(FSeen)) then
+    FSeen[Sub.Sector.Index] := 1;
   FFront := Sub.Sector;
   Light := (FFront.LightLevel shr 4) + FExtra;
   if Light < 0 then
@@ -1423,11 +1527,8 @@ end;
 
 procedure TRenderer.DrawPlanes;
 var
-  I, X, Y, T1, B1, Light, Index, Spot, Dest: Integer;
-  Distance, Length, XFrac, YFrac, PlaneZ: Integer;
+  I, X, T1, B1, Light, PlaneZ, Stop: Integer;
   P: TPlane;
-  CachedY: Integer;
-  Pix: Byte;
 begin
   for I := 0 to FPlanes.Count - 1 do
   begin
@@ -1468,48 +1569,165 @@ begin
     PlaneZ := AbsFixed(AsI32(Int64(P.Height) - FViewZ));
     if PlaneZ = 0 then
       Continue;
-    CachedY := -1;
-    Distance := 0;
-    for X := P.MinX to P.MaxX do
+    FPlaneHeight := PlaneZ;
+    FPlaneLight := Light;
+    FPlanePic := P.Pic;
+    Stop := P.MaxX + 1;
+    for X := P.MinX to Stop do
+      MakeSpans(X, PlaneTop(P, X - 1), PlaneBottom(P, X - 1), PlaneTop(P, X), PlaneBottom(P, X));
+  end;
+end;
+
+function TRenderer.PlaneTop(Plane: TObject; X: Integer): Integer;
+var
+  P: TPlane;
+begin
+  if (Plane = nil) or (X < 0) or (X >= SCREENWIDTH) then
+    Exit($FF);
+  P := TPlane(Plane);
+  Result := P.Top[X];
+end;
+
+function TRenderer.PlaneBottom(Plane: TObject; X: Integer): Integer;
+var
+  P: TPlane;
+begin
+  if (Plane = nil) or (X < 0) or (X >= SCREENWIDTH) then
+    Exit(0);
+  P := TPlane(Plane);
+  Result := P.Bottom[X];
+end;
+
+procedure TRenderer.MapPlane(Y, X1, X2: Integer);
+var
+  Distance, Length, Index: Integer;
+  Ang: Cardinal;
+begin
+  if (Y < 0) or (Y >= FViewHeight) or (X1 > X2) then
+    Exit;
+  if FPlaneHeight <> FCachedHeight[Y] then
+  begin
+    FCachedHeight[Y] := FPlaneHeight;
+    Distance := FixedMul(FPlaneHeight, FYSlope[Y]);
+    FCachedDistance[Y] := Distance;
+    FCachedXStep[Y] := FixedMul(Distance, FBaseXScale);
+    FCachedYStep[Y] := FixedMul(Distance, FBaseYScale);
+  end
+  else
+    Distance := FCachedDistance[Y];
+  FDsXStep := FCachedXStep[Y];
+  FDsYStep := FCachedYStep[Y];
+  Length := FixedMul(Distance, FDistScale[X1]);
+  Ang := UShr32(AsU32(Int64(FViewAngle) + FXtoViewAngle[X1]), 19) and 8191;
+  FDsXFrac := AsI32(Int64(FViewX) + FixedMul(FineSin(Cardinal((Ang + 2048) and 8191) shl 19), Length));
+  FDsYFrac := AsI32(-Int64(FViewY) - FixedMul(FineSin(Cardinal(Ang) shl 19), Length));
+  Index := Integer(UShr32(Distance, LIGHTZSHIFT));
+  if Index > 127 then
+    Index := 127;
+  if Index < 0 then
+    Index := 0;
+  FDcLight := FZLight[FPlaneLight, Index];
+  FDsY := Y;
+  FDsX1 := X1;
+  FDsX2 := X2;
+  DrawSpan;
+end;
+
+procedure TRenderer.MakeSpans(X, T1, B1, T2, B2: Integer);
+begin
+  while (T1 < T2) and (T1 <= B1) do
+  begin
+    if (T1 >= 0) and (T1 < SCREENHEIGHT) then
+      MapPlane(T1, FSpanStart[T1], X - 1);
+    Inc(T1);
+  end;
+  while (B1 > B2) and (B1 >= T1) do
+  begin
+    if (B1 >= 0) and (B1 < SCREENHEIGHT) then
+      MapPlane(B1, FSpanStart[B1], X - 1);
+    Dec(B1);
+  end;
+  while (T2 < T1) and (T2 <= B2) do
+  begin
+    if (T2 >= 0) and (T2 < SCREENHEIGHT) then
+      FSpanStart[T2] := X;
+    Inc(T2);
+  end;
+  while (B2 > B1) and (B2 >= T2) do
+  begin
+    if (B2 >= 0) and (B2 < SCREENHEIGHT) then
+      FSpanStart[B2] := X;
+    Dec(B2);
+  end;
+end;
+
+procedure TRenderer.DrawSpan;
+var
+  X1, X2, XFrac, YFrac, Count, Dest, Spot: Integer;
+  Pix: Byte;
+begin
+  X1 := FDsX1;
+  X2 := FDsX2;
+  XFrac := FDsXFrac;
+  YFrac := FDsYFrac;
+  if FDetail <> 0 then
+  begin
+    X1 := X1 shl 1;
+    X2 := X2 shl 1;
+    Dest := FYLookup[FDsY] + FColumnOfs[X1];
+    Count := (X2 - X1) shr 1;
+    while (Count >= 0) and (Dest + 1 < SCREENPIXELS) do
     begin
-      if (X < 0) or (X >= FViewWidth) then
-        Continue;
-      T1 := P.Top[X];
-      B1 := P.Bottom[X];
-      if (T1 > B1) or (T1 = $FF) then
-        Continue;
-      if T1 < 0 then
-        T1 := 0;
-      if B1 >= FViewHeight then
-        B1 := FViewHeight - 1;
-      for Y := T1 to B1 do
+      Spot := (SHar32(XFrac, 16) and 63) or (SHar32(YFrac, 10) and $FC0);
+      Pix := FRes.MapColor(FDcLight, FRes.FlatPixel(FPlanePic, Spot));
+      if Dest >= 0 then
       begin
-        if (Y < 0) or (Y >= FViewHeight) then
-          Continue;
-        if Y <> CachedY then
-        begin
-          CachedY := Y;
-          Distance := FixedMul(PlaneZ, FYSlope[Y]);
-        end;
-        Length := FixedMul(Distance, FDistScale[X]);
-        Index := Integer(UShr32(AsU32(Int64(FViewAngle) + FXtoViewAngle[X]), 19) and 8191);
-        XFrac := AsI32(Int64(FViewX) + FixedMul(FineSin(Cardinal((Index + 2048) and 8191) shl 19), Length));
-        YFrac := AsI32(-Int64(FViewY) - FixedMul(FineSin(Cardinal(Index) shl 19), Length));
-        Index := UShr32(Distance, LIGHTZSHIFT);
-        if Index > 127 then
-          Index := 127;
-        if Index < 0 then
-          Index := 0;
-        Spot := (SHar32(XFrac, 16) and 63) or (SHar32(YFrac, 10) and $FC0);
-        Pix := FRes.MapColor(FZLight[Light, Index], FRes.FlatPixel(P.Pic, Spot));
-        Dest := FYLookup[Y] + FColumnOfs[X shl FDetail];
-        if (Dest >= 0) and (Dest < SCREENPIXELS) then
-          FFb[Dest] := Pix;
-        if (FDetail <> 0) and (Dest + 1 >= 0) and (Dest + 1 < SCREENPIXELS) then
-          FFb[Dest + 1] := Pix;
+        FFb[Dest] := Pix;
+        FFb[Dest + 1] := Pix;
       end;
+      Inc(Dest, 2);
+      XFrac := AsI32(Int64(XFrac) + FDsXStep);
+      YFrac := AsI32(Int64(YFrac) + FDsYStep);
+      Dec(Count);
+    end;
+  end
+  else
+  begin
+    Dest := FYLookup[FDsY] + FColumnOfs[X1];
+    Count := X2 - X1;
+    while (Count >= 0) and (Dest < SCREENPIXELS) do
+    begin
+      Spot := (SHar32(XFrac, 16) and 63) or (SHar32(YFrac, 10) and $FC0);
+      Pix := FRes.MapColor(FDcLight, FRes.FlatPixel(FPlanePic, Spot));
+      if Dest >= 0 then
+        FFb[Dest] := Pix;
+      Inc(Dest);
+      XFrac := AsI32(Int64(XFrac) + FDsXStep);
+      YFrac := AsI32(Int64(YFrac) + FDsYStep);
+      Dec(Count);
     end;
   end;
+end;
+
+function TRenderer.FuzzColor(X, Y: Integer): Byte;
+const
+  Dir: array[0..49] of Integer = (
+    1, -1, 1, -1, 1, 1, -1, 1, 1, -1, 1, 1, 1, -1, 1, 1, 1, -1, -1, -1, -1, 1, -1, -1, 1,
+    1, 1, 1, -1, 1, -1, 1, 1, -1, -1, 1, 1, -1, -1, -1, -1, 1, 1, 1, 1, -1, 1, 1, -1, 1);
+var
+  Off, Src, Pix: Integer;
+begin
+  if (Y < 0) or (Y > High(FYLookup)) then
+    Exit(0);
+  Off := FYLookup[Y] + FColumnOfs[X shl FDetail];
+  Src := Off + Dir[FFuzzPos] * SCREENWIDTH;
+  FFuzzPos := (FFuzzPos + 1) mod 50;
+  if (Src < 0) or (Src >= Length(FFb)) then
+    Src := Off;
+  if (Src < 0) or (Src >= Length(FFb)) then
+    Exit(0);
+  Pix := FFb[Src];
+  Result := FRes.MapColor(6, Pix);
 end;
 
 procedure TRenderer.DrawMapThings(World: TWorld; Skill: Integer);
@@ -1518,7 +1736,7 @@ var
   RelX, RelY, Gxt, Gyt, IScale, StartFrac, XiScale, TexMid: Integer;
   Th: TMapThing;
   Spr: string;
-  Frame, Height, Flags: Integer;
+  Frame, Height, Flags, Lit: Integer;
   Sub: TSubsector;
   Patch: TBytes;
   VisX1, VisX2, X, Col, Column, Y, Yl, Yh, Source, Len, TopDelta: Integer;
@@ -1595,12 +1813,13 @@ begin
       Th.BodyHeight := Height;
       Th.Health := ThingHp;
     end;
-    Gx := AsI32(Int64(Th.X) * 65536);
-    Gy := AsI32(Int64(Th.Y) * 65536);
+    Gx := AsI32(Int64(Th.X) * 65536 + Th.XFrac);
+    Gy := AsI32(Int64(Th.Y) * 65536 + Th.YFrac);
     Sub := World.PointInSubsector(Gx, Gy);
     if (Sub = nil) or (Sub.Sector = nil) then
       Continue;
-    if (Sub.Index < 0) or (Sub.Index >= Length(FSeen)) or (FSeen[Sub.Index] = 0) then
+    if (Sub.Sector.Index < 0) or (Sub.Sector.Index >= Length(FSeen)) or
+      (FSeen[Sub.Sector.Index] = 0) then
       Continue;
     if Th.HasZ then
       Gz := Th.Z
@@ -1776,6 +1995,13 @@ begin
           Yh := FViewHeight - 1;
         if Yh >= SCREENHEIGHT then
           Yh := SCREENHEIGHT - 1;
+        if (Flags and $40000) <> 0 then
+        begin
+          if Yl < 1 then
+            Yl := 1;
+          if Yh > FViewHeight - 2 then
+            Yh := FViewHeight - 2;
+        end;
         if Yl <= Yh then
         begin
           Idx := FixedMul(AsI32((Int64(Yl) shl 16) - (Int64(SprTop) + Int64(SprScale) * TopDelta)), YIScale);
@@ -1792,10 +2018,14 @@ begin
             if (Dest >= 0) and (Source + Dest < Length(Patch)) and (Y >= 0) and (Y < SCREENHEIGHT) then
             begin
               Off := FYLookup[Y] + FColumnOfs[X shl FDetail];
+              if (Flags and $40000) <> 0 then
+                Lit := FuzzColor(X, Y)
+              else
+                Lit := FRes.MapColor(SprLight, Patch[Source + Dest]);
               if (Off >= 0) and (Off < SCREENPIXELS) then
-                FFb[Off] := FRes.MapColor(SprLight, Patch[Source + Dest]);
+                FFb[Off] := Lit;
               if (FDetail <> 0) and (Off + 1 >= 0) and (Off + 1 < SCREENPIXELS) then
-                FFb[Off + 1] := FRes.MapColor(SprLight, Patch[Source + Dest]);
+                FFb[Off + 1] := Lit;
             end;
             Idx := AsI32(Int64(Idx) + YIScale);
             Inc(Y);

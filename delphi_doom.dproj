@@ -280,6 +280,9 @@
             <MainSource>MainSource</MainSource>
         </DelphiCompile>
         <DCCReference Include="src\Doom.Compat.pas"/>
+        <DCCReference Include="src\Doom.Rng.pas"/>
+        <DCCReference Include="src\Doom.States.pas"/>
+        <DCCReference Include="src\Doom.Attack.pas"/>
         <DCCReference Include="src\Doom.Wad.pas"/>
         <DCCReference Include="src\Doom.VVideo.pas"/>
         <DCCReference Include="src\Doom.Tables.pas"/>

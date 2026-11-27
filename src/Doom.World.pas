@@ -74,6 +74,8 @@ type
     BackSector: TSector;
     BBox: array[0..3] of Integer;
     Index: Integer;
+    SightMark: Integer;
+    BlockMark: Integer;
   end;
 
   TSeg = class
@@ -127,6 +129,8 @@ type
     Tics: Integer;
     DidFire: Boolean;
     HasZ: Boolean;
+    StandKnown: Boolean;
+    StandZ: Integer;
     Z: Integer;
     MomX: Integer;
     MomY: Integer;
@@ -137,11 +141,28 @@ type
     Ambush: Boolean;
     FromPlayer: Boolean;
     MissileDmg: Integer;
+    Source: TMapThing;
+    Target: TMapThing;
+    Threshold: Integer;
+    LastLook: Integer;
+    State: Integer;
+    Reaction: Integer;
+    JustAttacked: Boolean;
+    JustHit: Boolean;
+    XFrac: Integer;
+    YFrac: Integer;
+    StepDir: Integer;
+    StepFX: Integer;
+    StepFY: Integer;
   end;
 
   TMapPoint = record
     X: Integer;
     Y: Integer;
+  end;
+
+  TBoxWalk = record
+    Xl, Xh, Yl, Yh, Bx, By, Off, Gen: Integer;
   end;
 
   TWorld = class
@@ -164,10 +185,20 @@ type
     function ThingCount: Integer;
     function ThingAt(Index: Integer): TMapThing;
     procedure AddThing(Th: TMapThing);
+    procedure RemoveThing(Th: TMapThing);
     function PlayerViewX: Integer;
     function PlayerViewY: Integer;
     function PlayerViewAngle: Cardinal;
     function PointInSubsector(X, Y: Integer): TSubsector;
+    function Rejects(A, B: TSector): Boolean;
+    function TraceVisits(X1, Y1, X2, Y2, Tx, Ty: Integer): Boolean;
+    procedure CollectTraceLines(var X1, Y1: Integer; X2, Y2: Integer);
+    function TraceLineCount: Integer;
+    function TraceLineAt(Index: Integer): TLine;
+    function TraceUsesBlockmap: Boolean;
+    function MapBlock(X, Y: Integer; out Bx, By: Integer): Boolean;
+    procedure StartBoxWalk(var St: TBoxWalk; L, B, R, T: Integer);
+    function NextBoxLine(var St: TBoxWalk; out Ln: TLine): Boolean;
   private
     FVertexes: TObjectList<TVertex>;
     FSectors: TObjectList<TSector>;
@@ -184,6 +215,9 @@ type
     FBmapOrgY: Integer;
     FBmapWidth: Integer;
     FBmapHeight: Integer;
+    FBlockGen: Integer;
+    FTraceLines: TList<TLine>;
+    FTraceBlockmap: Boolean;
     FMapName: string;
     FPlayerFound: Boolean;
     FPlayerX: Integer;
@@ -282,10 +316,12 @@ begin
   FSubsectors := TObjectList<TSubsector>.Create(True);
   FNodes := TObjectList<TNode>.Create(True);
   FThings := TObjectList<TMapThing>.Create(True);
+  FTraceLines := TList<TLine>.Create;
 end;
 
 destructor TWorld.Destroy;
 begin
+  FTraceLines.Free;
   FThings.Free;
   FNodes.Free;
   FSubsectors.Free;
@@ -368,6 +404,17 @@ begin
     FThings.Add(Th);
 end;
 
+procedure TWorld.RemoveThing(Th: TMapThing);
+var
+  I: Integer;
+begin
+  if Th = nil then
+    Exit;
+  I := FThings.IndexOf(Th);
+  if I >= 0 then
+    FThings.Delete(I);
+end;
+
 function TWorld.PlayerViewX: Integer;
 begin
   Result := AsI32(Int64(FPlayerX) * FRACUNIT);
@@ -419,6 +466,24 @@ begin
     Result := FSubsectors[NodeNum]
   else
     Result := FSubsectors[0];
+end;
+
+function TWorld.Rejects(A, B: TSector): Boolean;
+var
+  P, N: Integer;
+begin
+  Result := False;
+  if (A = nil) or (B = nil) then
+    Exit;
+  N := SectorCount;
+  if (N <= 0) or (Length(FReject) = 0) then
+    Exit;
+  P := A.Index * N + B.Index;
+  if (P shr 3) < 0 then
+    Exit;
+  if (P shr 3) >= Length(FReject) then
+    Exit;
+  Result := (FReject[P shr 3] and (1 shl (P and 7))) <> 0;
 end;
 
 procedure TWorld.ClearMap;
@@ -667,10 +732,10 @@ begin
     P := O + 8;
     for Child := 0 to 1 do
     begin
-      Nd.BBox[Child, 0] := MapFixed(I16(Data, P));
-      Nd.BBox[Child, 1] := MapFixed(I16(Data, P + 2));
-      Nd.BBox[Child, 2] := MapFixed(I16(Data, P + 4));
-      Nd.BBox[Child, 3] := MapFixed(I16(Data, P + 6));
+      Nd.BBox[Child, 3] := MapFixed(I16(Data, P));
+      Nd.BBox[Child, 2] := MapFixed(I16(Data, P + 2));
+      Nd.BBox[Child, 0] := MapFixed(I16(Data, P + 4));
+      Nd.BBox[Child, 1] := MapFixed(I16(Data, P + 6));
       Inc(P, 8);
     end;
     Nd.Children[0] := U16(Data, P);
@@ -701,7 +766,7 @@ begin
     Th.Dead := False;
     Th.FrameUse := -1;
     Th.Ai := 0;
-    Th.MoveDir := 8;
+    Th.MoveDir := 0;
     Th.MoveCount := 0;
     Th.Speed := 0;
     Th.Kind := 0;
@@ -718,6 +783,15 @@ begin
     Th.Ambush := False;
     Th.FromPlayer := False;
     Th.MissileDmg := 0;
+    Th.LastLook := 0;
+    Th.State := 0;
+    Th.Reaction := 0;
+    Th.JustAttacked := False;
+    Th.XFrac := 0;
+    Th.YFrac := 0;
+    Th.StepDir := -1;
+    Th.StepFX := 0;
+    Th.StepFY := 0;
     FThings.Add(Th);
     if (not FPlayerFound) and (Th.ThingType = 1) then
     begin
@@ -751,6 +825,315 @@ begin
   SetLength(FBlockMap, Count);
   for I := 0 to Count - 1 do
     FBlockMap[I] := FBlockMapLump[4 + I];
+end;
+
+function TWorld.TraceVisits(X1, Y1, X2, Y2, Tx, Ty: Integer): Boolean;
+const
+  SHIFT = 23;
+  BTO = 7;
+  BLOCK = 128 * 65536;
+var
+  X1m, Y1m, X2m, Y2m, Xt1, Yt1, Xt2, Yt2, TbX, TbY: Integer;
+  MapX, MapY, MapXStep, MapYStep, Partial, YStep, XStep: Integer;
+  YIntercept, XIntercept, Count, Span: Integer;
+begin
+  // P_PathTraverse only tests a thing whose center block the shot DDA visits.
+  Result := True;
+  if FBmapWidth <= 0 then
+    Exit;
+  Result := False;
+  if ((X1 - FBmapOrgX) and (BLOCK - 1)) = 0 then
+    Inc(X1, 65536);
+  if ((Y1 - FBmapOrgY) and (BLOCK - 1)) = 0 then
+    Inc(Y1, 65536);
+  X1m := AsI32(Int64(X1) - FBmapOrgX);
+  Y1m := AsI32(Int64(Y1) - FBmapOrgY);
+  X2m := AsI32(Int64(X2) - FBmapOrgX);
+  Y2m := AsI32(Int64(Y2) - FBmapOrgY);
+  Xt1 := SHar32(X1m, SHIFT);
+  Yt1 := SHar32(Y1m, SHIFT);
+  Xt2 := SHar32(X2m, SHIFT);
+  Yt2 := SHar32(Y2m, SHIFT);
+  TbX := SHar32(AsI32(Int64(Tx) - FBmapOrgX), SHIFT);
+  TbY := SHar32(AsI32(Int64(Ty) - FBmapOrgY), SHIFT);
+  if Xt2 > Xt1 then
+  begin
+    MapXStep := 1;
+    Partial := 65536 - (SHar32(X1m, BTO) and 65535);
+    Span := AsI32(Int64(X2m) - X1m);
+    if Span < 0 then
+      Span := -Span;
+    YStep := FixedDiv(AsI32(Int64(Y2m) - Y1m), Span);
+  end
+  else if Xt2 < Xt1 then
+  begin
+    MapXStep := -1;
+    Partial := SHar32(X1m, BTO) and 65535;
+    Span := AsI32(Int64(X2m) - X1m);
+    if Span < 0 then
+      Span := -Span;
+    YStep := FixedDiv(AsI32(Int64(Y2m) - Y1m), Span);
+  end
+  else
+  begin
+    MapXStep := 0;
+    Partial := 65536;
+    YStep := 256 * 65536;
+  end;
+  YIntercept := AsI32(Int64(SHar32(Y1m, BTO)) + FixedMul(Partial, YStep));
+  if Yt2 > Yt1 then
+  begin
+    MapYStep := 1;
+    Partial := 65536 - (SHar32(Y1m, BTO) and 65535);
+    Span := AsI32(Int64(Y2m) - Y1m);
+    if Span < 0 then
+      Span := -Span;
+    XStep := FixedDiv(AsI32(Int64(X2m) - X1m), Span);
+  end
+  else if Yt2 < Yt1 then
+  begin
+    MapYStep := -1;
+    Partial := SHar32(Y1m, BTO) and 65535;
+    Span := AsI32(Int64(Y2m) - Y1m);
+    if Span < 0 then
+      Span := -Span;
+    XStep := FixedDiv(AsI32(Int64(X2m) - X1m), Span);
+  end
+  else
+  begin
+    MapYStep := 0;
+    Partial := 65536;
+    XStep := 256 * 65536;
+  end;
+  XIntercept := AsI32(Int64(SHar32(X1m, BTO)) + FixedMul(Partial, XStep));
+  MapX := Xt1;
+  MapY := Yt1;
+  for Count := 1 to 64 do
+  begin
+    if (MapX = TbX) and (MapY = TbY) then
+      Exit(True);
+    if (MapX = Xt2) and (MapY = Yt2) then
+      Break;
+    if SHar32(YIntercept, 16) = MapY then
+    begin
+      YIntercept := AsI32(Int64(YIntercept) + YStep);
+      Inc(MapX, MapXStep);
+    end
+    else if SHar32(XIntercept, 16) = MapX then
+    begin
+      XIntercept := AsI32(Int64(XIntercept) + XStep);
+      Inc(MapY, MapYStep);
+    end
+    else
+      Break;
+  end;
+end;
+
+procedure TWorld.CollectTraceLines(var X1, Y1: Integer; X2, Y2: Integer);
+const
+  SHIFT = 23;
+  BTO = 7;
+  BLOCK = 128 * 65536;
+var
+  X1m, Y1m, X2m, Y2m, Xt1, Yt1, Xt2, Yt2: Integer;
+  MapX, MapY, MapXStep, MapYStep, Partial, YStep, XStep: Integer;
+  YIntercept, XIntercept, Count, Span, Off, N: Integer;
+
+  procedure AddBlock(Bx, By: Integer);
+  begin
+    if (Bx < 0) or (By < 0) or (Bx >= FBmapWidth) or (By >= FBmapHeight) then
+      Exit;
+    Off := FBlockMap[By * FBmapWidth + Bx];
+    while (Off >= 0) and (Off < Length(FBlockMapLump)) do
+    begin
+      N := FBlockMapLump[Off];
+      Inc(Off);
+      if N = 65535 then
+        Break;
+      if (N >= 0) and (N < FLines.Count) then
+        FTraceLines.Add(FLines[N]);
+    end;
+  end;
+
+begin
+  FTraceLines.Clear;
+  FTraceBlockmap := FBmapWidth > 0;
+  if not FTraceBlockmap then
+  begin
+    for N := 0 to FLines.Count - 1 do
+      FTraceLines.Add(FLines[N]);
+    Exit;
+  end;
+  if ((X1 - FBmapOrgX) and (BLOCK - 1)) = 0 then
+    Inc(X1, 65536);
+  if ((Y1 - FBmapOrgY) and (BLOCK - 1)) = 0 then
+    Inc(Y1, 65536);
+  X1m := AsI32(Int64(X1) - FBmapOrgX);
+  Y1m := AsI32(Int64(Y1) - FBmapOrgY);
+  X2m := AsI32(Int64(X2) - FBmapOrgX);
+  Y2m := AsI32(Int64(Y2) - FBmapOrgY);
+  Xt1 := SHar32(X1m, SHIFT);
+  Yt1 := SHar32(Y1m, SHIFT);
+  Xt2 := SHar32(X2m, SHIFT);
+  Yt2 := SHar32(Y2m, SHIFT);
+  if Xt2 > Xt1 then
+  begin
+    MapXStep := 1;
+    Partial := 65536 - (SHar32(X1m, BTO) and 65535);
+    Span := AsI32(Int64(X2m) - X1m);
+    if Span < 0 then
+      Span := -Span;
+    YStep := FixedDiv(AsI32(Int64(Y2m) - Y1m), Span);
+  end
+  else if Xt2 < Xt1 then
+  begin
+    MapXStep := -1;
+    Partial := SHar32(X1m, BTO) and 65535;
+    Span := AsI32(Int64(X2m) - X1m);
+    if Span < 0 then
+      Span := -Span;
+    YStep := FixedDiv(AsI32(Int64(Y2m) - Y1m), Span);
+  end
+  else
+  begin
+    MapXStep := 0;
+    Partial := 65536;
+    YStep := 256 * 65536;
+  end;
+  YIntercept := AsI32(Int64(SHar32(Y1m, BTO)) + FixedMul(Partial, YStep));
+  if Yt2 > Yt1 then
+  begin
+    MapYStep := 1;
+    Partial := 65536 - (SHar32(Y1m, BTO) and 65535);
+    Span := AsI32(Int64(Y2m) - Y1m);
+    if Span < 0 then
+      Span := -Span;
+    XStep := FixedDiv(AsI32(Int64(X2m) - X1m), Span);
+  end
+  else if Yt2 < Yt1 then
+  begin
+    MapYStep := -1;
+    Partial := SHar32(Y1m, BTO) and 65535;
+    Span := AsI32(Int64(Y2m) - Y1m);
+    if Span < 0 then
+      Span := -Span;
+    XStep := FixedDiv(AsI32(Int64(X2m) - X1m), Span);
+  end
+  else
+  begin
+    MapYStep := 0;
+    Partial := 65536;
+    XStep := 256 * 65536;
+  end;
+  XIntercept := AsI32(Int64(SHar32(X1m, BTO)) + FixedMul(Partial, XStep));
+  MapX := Xt1;
+  MapY := Yt1;
+  for Count := 1 to 64 do
+  begin
+    AddBlock(MapX, MapY);
+    if (MapX = Xt2) and (MapY = Yt2) then
+      Break;
+    if SHar32(YIntercept, 16) = MapY then
+    begin
+      YIntercept := AsI32(Int64(YIntercept) + YStep);
+      Inc(MapX, MapXStep);
+    end
+    else if SHar32(XIntercept, 16) = MapX then
+    begin
+      XIntercept := AsI32(Int64(XIntercept) + XStep);
+      Inc(MapY, MapYStep);
+    end;
+  end;
+end;
+
+function TWorld.TraceLineCount: Integer;
+begin
+  Result := FTraceLines.Count;
+end;
+
+function TWorld.TraceLineAt(Index: Integer): TLine;
+begin
+  Result := FTraceLines[Index];
+end;
+
+function TWorld.TraceUsesBlockmap: Boolean;
+begin
+  Result := FTraceBlockmap;
+end;
+
+function TWorld.MapBlock(X, Y: Integer; out Bx, By: Integer): Boolean;
+begin
+  Result := FBmapWidth > 0;
+  Bx := 0;
+  By := 0;
+  if not Result then
+    Exit;
+  Bx := SHar32(AsI32(Int64(X) - FBmapOrgX), 23);
+  By := SHar32(AsI32(Int64(Y) - FBmapOrgY), 23);
+end;
+
+procedure TWorld.StartBoxWalk(var St: TBoxWalk; L, B, R, T: Integer);
+begin
+  Inc(FBlockGen);
+  if FBlockGen = 0 then
+    Inc(FBlockGen);
+  St.Gen := FBlockGen;
+  St.Off := -1;
+  St.Bx := 0;
+  St.By := 0;
+  if FBmapWidth <= 0 then
+  begin
+    St.Xl := 1;
+    St.Xh := 0;
+    Exit;
+  end;
+  St.Xl := SHar32(AsI32(Int64(L) - FBmapOrgX), 23);
+  St.Xh := SHar32(AsI32(Int64(R) - FBmapOrgX), 23);
+  St.Yl := SHar32(AsI32(Int64(B) - FBmapOrgY), 23);
+  St.Yh := SHar32(AsI32(Int64(T) - FBmapOrgY), 23);
+  St.Bx := St.Xl;
+  St.By := St.Yl;
+end;
+
+function TWorld.NextBoxLine(var St: TBoxWalk; out Ln: TLine): Boolean;
+var
+  N: Integer;
+begin
+  Ln := nil;
+  Result := False;
+  if St.Xh < St.Xl then
+    Exit;
+  while St.Bx <= St.Xh do
+  begin
+    while St.By <= St.Yh do
+    begin
+      if (St.Bx >= 0) and (St.By >= 0) and (St.Bx < FBmapWidth) and (St.By < FBmapHeight) then
+      begin
+        if St.Off < 0 then
+          St.Off := FBlockMap[St.By * FBmapWidth + St.Bx];
+        while (St.Off >= 0) and (St.Off < Length(FBlockMapLump)) do
+        begin
+          N := FBlockMapLump[St.Off];
+          Inc(St.Off);
+          if N = 65535 then
+            Break;
+          if (N < 0) or (N >= FLines.Count) then
+            Continue;
+          Ln := FLines[N];
+          if Ln.BlockMark = St.Gen then
+            Continue;
+          Ln.BlockMark := St.Gen;
+          Result := True;
+          Exit;
+        end;
+      end;
+      St.Off := -1;
+      Inc(St.By);
+    end;
+    St.By := St.Yl;
+    St.Off := -1;
+    Inc(St.Bx);
+  end;
 end;
 
 procedure TWorld.LoadReject(const Data: TBytes);

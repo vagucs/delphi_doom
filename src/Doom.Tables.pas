@@ -22,62 +22,23 @@ function FineCos(Angle: Cardinal): Integer;
 function FineTangentAt(Index: Integer): Integer;
 function TanToAngle(Index: Integer): Cardinal;
 function SlopeDiv(Num, Den: Integer): Integer;
+function AngleTo(X1, Y1, X2, Y2: Integer): Cardinal;
 
 implementation
 
 uses
-  System.Math, Doom.Compat;
+  Doom.Compat;
 
 const
   FINEANGLES = 8192;
   FINEMASK = 8191;
-  FRACUNIT = 65536;
   SLOPERANGE = 2048;
   ANG90 = $40000000;
-
-var
-  GInited: Boolean;
-  GSin: array of Integer;
-  GTan: array of Integer;
-  GAtan: array of Integer;
+  ANG180 = $80000000;
+{$I Doom.Tables.inc}
 
 procedure InitTables;
-var
-  I: Integer;
-  A: Double;
-  V: Int64;
 begin
-  if GInited then
-    Exit;
-  SetLength(GSin, FINEANGLES div 4 * 5);
-  for I := 0 to High(GSin) do
-  begin
-    A := (I + 0.5) * Pi * 2 / FINEANGLES;
-    GSin[I] := Trunc(FRACUNIT * Sin(A));
-  end;
-  SetLength(GTan, FINEANGLES div 2);
-  for I := 0 to High(GTan) do
-  begin
-    A := (I - FINEANGLES div 4 + 0.5) * Pi * 2 / FINEANGLES;
-    if Abs(Cos(A)) < 1.0E-8 then
-    begin
-      if A > 0 then
-        V := $7FFFFFFF
-      else
-        V := -$7FFFFFFF;
-    end
-    else
-      V := Trunc(FRACUNIT * Tan(A));
-    if V > $7FFFFFFF then
-      V := $7FFFFFFF
-    else if V < -$7FFFFFFF then
-      V := -$7FFFFFFF;
-    GTan[I] := Integer(V);
-  end;
-  SetLength(GAtan, SLOPERANGE + 1);
-  for I := 0 to SLOPERANGE do
-    GAtan[I] := Integer(AsU32(Trunc(ArcTan(I / SLOPERANGE) / (Pi * 2) * 4294967296.0)));
-  GInited := True;
 end;
 
 function FineIndex(Angle: Cardinal): Integer;
@@ -87,34 +48,64 @@ end;
 
 function FineSin(Angle: Cardinal): Integer;
 begin
-  InitTables;
-  Result := GSin[FineIndex(Angle)];
+  Result := BAKE_SIN[FineIndex(Angle)];
 end;
 
 function FineCos(Angle: Cardinal): Integer;
 begin
-  InitTables;
-  Result := GSin[(FineIndex(Angle) + FINEANGLES div 4) and FINEMASK];
+  Result := BAKE_SIN[FineIndex(Angle) + FINEANGLES div 4];
 end;
 
 function FineTangentAt(Index: Integer): Integer;
 begin
-  InitTables;
   if Index < 0 then
     Index := 0;
-  if Index > High(GTan) then
-    Index := High(GTan);
-  Result := GTan[Index];
+  if Index > High(BAKE_TAN) then
+    Index := High(BAKE_TAN);
+  Result := BAKE_TAN[Index];
 end;
 
 function TanToAngle(Index: Integer): Cardinal;
 begin
-  InitTables;
   if Index < 0 then
     Index := 0;
   if Index > SLOPERANGE then
     Index := SLOPERANGE;
-  Result := Cardinal(GAtan[Index]);
+  Result := BAKE_ATAN[Index];
+end;
+
+function AngleTo(X1, Y1, X2, Y2: Integer): Cardinal;
+var
+  X, Y: Integer;
+begin
+  X := AsI32(Int64(X2) - X1);
+  Y := AsI32(Int64(Y2) - Y1);
+  if (X = 0) and (Y = 0) then
+    Exit(0);
+  if X >= 0 then
+  begin
+    if Y >= 0 then
+    begin
+      if X > Y then
+        Exit(TanToAngle(SlopeDiv(Y, X)));
+      Exit(AsU32(Int64(ANG90) - 1 - TanToAngle(SlopeDiv(X, Y))));
+    end;
+    Y := -Y;
+    if X > Y then
+      Exit(AsU32(-Int64(TanToAngle(SlopeDiv(Y, X)))));
+    Exit(AsU32($C0000000 + Int64(TanToAngle(SlopeDiv(X, Y)))));
+  end;
+  X := -X;
+  if Y >= 0 then
+  begin
+    if X > Y then
+      Exit(AsU32(Int64(ANG180) - 1 - TanToAngle(SlopeDiv(Y, X))));
+    Exit(AsU32(Int64(ANG90) + TanToAngle(SlopeDiv(X, Y))));
+  end;
+  Y := -Y;
+  if X > Y then
+    Exit(AsU32(Int64(ANG180) + TanToAngle(SlopeDiv(Y, X))));
+  Result := AsU32($C0000000 - 1 - Int64(TanToAngle(SlopeDiv(X, Y))));
 end;
 
 function SlopeDiv(Num, Den: Integer): Integer;
