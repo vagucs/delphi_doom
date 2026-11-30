@@ -30,6 +30,12 @@ function GunTrace(World: TWorld; Source: TMapThing; X, Y, Z, Height: Integer; Ai
 function SkyPuffSkip(Ln: TLine; HitZ: Integer): Boolean;
 function CanStep(World: TWorld; Th: TMapThing; NX, NY: Integer; out BlockLn: TLine): Boolean;
 function LedgeBlocks(World: TWorld; Th: TMapThing; NX, NY: Integer): Boolean;
+function ThingFixedX(Th: TMapThing): Integer;
+function ThingFixedY(Th: TMapThing): Integer;
+function ThingBaseZ(World: TWorld; Th: TMapThing): Integer;
+procedure Gap(Ln: TLine; out OpenTop, OpenBot: Integer);
+function BoxMiss(L, R, B, T: Integer; Ln: TLine): Boolean;
+function LineBlocksBox(L, R, B, T: Integer; Ln: TLine): Integer;
 function BoxFloor(World: TWorld; X, Y, Rad: Integer): Integer;
 function OnLine(X, Y: Integer; Ln: TLine): Integer;
 

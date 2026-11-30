@@ -57,6 +57,7 @@ type
     FBlocks: array of Integer;
     FHeard: array of Boolean;
     procedure Drift(Th: TMapThing);
+    procedure Fall(Th: TMapThing);
     function Rnd: Integer;
     procedure Hear(Th: TMapThing; const Name: string);
     function Profile(Ed: Integer; out Speed, Kind: Integer; out Floats: Boolean): Boolean;
@@ -75,6 +76,7 @@ type
     function InMelee(Th: TMapThing): Boolean;
     function TargetMelee(Th: TMapThing): Boolean;
     function HitLine(X1, Y1, X2, Y2: Integer; Ln: TLine; out Along: Integer): Boolean;
+    function InThingBlocks(X, Y, Radius, Ox, Oy: Integer): Boolean;
     function Blocked(Th: TMapThing; NX, NY: Integer; out Hit: TLine): Boolean;
     function TryStep(Th: TMapThing; NX, NY: Integer): Boolean;
     procedure Wake(Th: TMapThing);
@@ -84,10 +86,12 @@ type
     procedure Idle(Th: TMapThing);
     procedure Chase(Th: TMapThing);
     procedure Attack(Th: TMapThing);
+    procedure LaunchSkull(Th: TMapThing);
+    procedure FaceSkull(Th: TMapThing);
     procedure FlySkull(Th: TMapThing);
     procedure NewDir(Th: TMapThing);
     procedure Hitscan(Th: TMapThing; Pellets: Integer);
-    procedure SpawnBall(Th: TMapThing; const Sprite: string; Speed, Dmg, Spread: Integer);
+    procedure SpawnBall(Th: TMapThing; const Sprite: string; Speed, Dmg, Spread: Integer; BamExtra: Integer = 0);
     procedure TickMissile(Th: TMapThing);
     procedure AdvanceDeath(Th: TMapThing);
     procedure Alert;
@@ -882,6 +886,22 @@ begin
   Result := P1 <> P2;
 end;
 
+function TEnemies.InThingBlocks(X, Y, Radius, Ox, Oy: Integer): Boolean;
+var
+  Xl, Yl, Xh, Yh, Bx, By: Integer;
+begin
+  // P_CheckPosition walks the blocks that cover the mover box plus MAXRADIUS.
+  // A centre past the raw 32-unit edge can still share that block.
+  if (FWorld = nil) or not FWorld.MapBlock(X, Y, Bx, By) then
+    Exit(True);
+  FWorld.MapBlock(AsI32(Int64(X) - Radius - 32 * 65536),
+    AsI32(Int64(Y) - Radius - 32 * 65536), Xl, Yl);
+  FWorld.MapBlock(AsI32(Int64(X) + Radius + 32 * 65536),
+    AsI32(Int64(Y) + Radius + 32 * 65536), Xh, Yh);
+  FWorld.MapBlock(Ox, Oy, Bx, By);
+  Result := (Bx >= Xl) and (Bx <= Xh) and (By >= Yl) and (By <= Yh);
+end;
+
 function TEnemies.Blocked(Th: TMapThing; NX, NY: Integer; out Hit: TLine): Boolean;
 var
   I, Along, Rad, H: Integer;
@@ -929,6 +949,11 @@ begin
   begin
     Other := FWorld.ThingAt(I);
     if (Other = nil) or (Other = Th) or ((Other.ActorFlags and 2) = 0) then
+      Continue;
+    // P_CheckPosition only walks blocks within MAXRADIUS of the mover box.
+    if not InThingBlocks(C, D, Th.Radius,
+      AsI32(Int64(Other.X) * 65536 + Other.XFrac),
+      AsI32(Int64(Other.Y) * 65536 + Other.YFrac)) then
       Continue;
     if (Abs(Int64(C) - (Int64(Other.X) * 65536 + Other.XFrac)) < Int64(Th.Radius) + Other.Radius) and
       (Abs(Int64(D) - (Int64(Other.Y) * 65536 + Other.YFrac)) < Int64(Th.Radius) + Other.Radius) then
@@ -995,6 +1020,10 @@ begin
       Continue;
     if (Other.ActorFlags and 2) = 0 then
       Continue;
+    if not InThingBlocks(C, D, Th.Radius,
+      AsI32(Int64(Other.X) * 65536 + Other.XFrac),
+      AsI32(Int64(Other.Y) * 65536 + Other.YFrac)) then
+      Continue;
     // PIT_CheckThing is a square in fixed point. Map units miss a barrel
     // when the step's fraction makes the gap one unit smaller than the radii.
     if (Abs(Int64(C) - (Int64(Other.X) * 65536 + Other.XFrac)) < Int64(Th.Radius) + Other.Radius) and
@@ -1012,7 +1041,7 @@ function TEnemies.TryStep(Th: TMapThing; NX, NY: Integer): Boolean;
 var
   Hit, Ln: TLine;
   Walk: TBoxWalk;
-  Cx, Cy, Ox, Oy, I: Integer;
+  Cx, Cy, Ox, Oy, I, ZNow: Integer;
 begin
   // O jogador nao e um mobj. CanStep so olha a lista de coisas, entao o
   // soldado atravessava o corpo dele e surgia no setor visivel. Blocked
@@ -1038,6 +1067,7 @@ begin
   begin
     Ox := AsI32(Int64(Th.X) * 65536 + Th.XFrac);
     Oy := AsI32(Int64(Th.Y) * 65536 + Th.YFrac);
+    ZNow := ThingBaseZ(FWorld, Th);
     Th.X := NX;
     Th.Y := NY;
     if Th.StepDir >= 0 then
@@ -1050,6 +1080,18 @@ begin
     Cy := AsI32(Int64(Th.Y) * 65536 + Th.YFrac);
     Th.StandZ := BoxFloor(FWorld, Cx, Cy, Th.Radius);
     Th.StandKnown := True;
+    if Th.Floats then
+    begin
+      if ZNow < Th.StandZ then
+        ZNow := Th.StandZ;
+      Th.HasZ := True;
+      Th.Z := ZNow;
+    end
+    else
+    begin
+      Th.HasZ := True;
+      Th.Z := Th.StandZ;
+    end;
     // P_TryMove trips a walk line only when the center changes side.
     if (FSpecials <> nil) and (FWorld <> nil) then
     begin
@@ -1059,10 +1101,13 @@ begin
       begin
         if not BoxStraddles(Cx, Cy, Th.Radius, Ln) then
           Continue;
-        if (Ln.Special <> 4) and (Ln.Special <> 10) and (Ln.Special <> 88) then
+        if (Ln.Special <> 4) and (Ln.Special <> 10) and (Ln.Special <> 88) and
+          (Ln.Special <> 39) and (Ln.Special <> 97) and (Ln.Special <> 125) and
+          (Ln.Special <> 126) then
           Continue;
         if OnLine(Ox, Oy, Ln) <> OnLine(Cx, Cy, Ln) then
-          FSpecials.MonsterCross(Ln);
+          if FSpecials.MonsterCross(Ln, Th, OnLine(Ox, Oy, Ln)) then
+            Break;
       end;
     end;
     Result := True;
@@ -1408,12 +1453,12 @@ begin
     FWorld.RemoveThing(Body);
 end;
 
-procedure TEnemies.SpawnBall(Th: TMapThing; const Sprite: string; Speed, Dmg, Spread: Integer);
+procedure TEnemies.SpawnBall(Th: TMapThing; const Sprite: string; Speed, Dmg, Spread: Integer; BamExtra: Integer);
 var
   Ball: TMapThing;
   Sub: TSubsector;
-  Px, Py, Far, Steps: Integer;
-  Fx, Fy: Int64;
+  Px, Py, Far, Steps, Feet: Integer;
+  Fx, Fy, Dx64, Dy64, Far64: Int64;
   Ang: Cardinal;
 begin
   if (Th = nil) or (FWorld = nil) then
@@ -1449,6 +1494,7 @@ begin
   Ball.MissileDmg := Dmg;
   Ball.Source := Th;
   Ball.Radius := 6 * 65536;
+  Ball.BodyHeight := 8 * 65536;
   Ball.HasZ := True;
   Ball.FrameUse := 0;
   Sub := FWorld.PointInSubsector(AsI32(Int64(Th.X) * 65536), AsI32(Int64(Th.Y) * 65536));
@@ -1464,7 +1510,27 @@ begin
     Steps := Far div Speed;
   if Steps < 1 then
     Steps := 1;
-  if FPlayer <> nil then
+  if (Th.Target <> nil) and (not Th.Target.Dead) and (Th.Target.Health > 0) then
+  begin
+    // P_SpawnMissile slopes to the chase target. A mancubus fighting a
+    // lost soul is not aiming at the player's feet.
+    Feet := ThingBaseZ(FWorld, Th);
+    Dx64 := Abs((Int64(Th.Target.X) * 65536 + Th.Target.XFrac) -
+      (Int64(Th.X) * 65536 + Th.XFrac));
+    Dy64 := Abs((Int64(Th.Target.Y) * 65536 + Th.Target.YFrac) -
+      (Int64(Th.Y) * 65536 + Th.YFrac));
+    if Dx64 < Dy64 then
+      Far64 := Dx64 + Dy64 - (Dx64 shr 1)
+    else
+      Far64 := Dx64 + Dy64 - (Dy64 shr 1);
+    Steps := 1;
+    if Speed > 0 then
+      Steps := Integer(Far64 div (Int64(Speed) * 65536));
+    if Steps < 1 then
+      Steps := 1;
+    Ball.MomZ := Integer((Int64(ThingBaseZ(FWorld, Th.Target)) - Feet) div Steps);
+  end
+  else if FPlayer <> nil then
     // P_SpawnMissile aims from the shooter's feet to the target's feet.
     // The ball itself is spawned 32 units higher, and that offset is not
     // part of the slope.
@@ -1481,6 +1547,14 @@ begin
   Ball.XFrac := Integer(Fx - Int64(Ball.X) * 65536);
   Ball.YFrac := Integer(Fy - Int64(Ball.Y) * 65536);
   Ball.Z := AsI32(Int64(Ball.Z) + Ball.MomZ div 2);
+  // FatAttack yaws the shot after P_CheckMissileSpawn. The nudge stays on
+  // the aim line; only the flying mom changes.
+  if BamExtra <> 0 then
+  begin
+    Ang := AsU32(Int64(Ang) + BamExtra);
+    Ball.MomX := FixedMul(Speed * 65536, FineCos(Ang));
+    Ball.MomY := FixedMul(Speed * 65536, FineSin(Ang));
+  end;
   FWorld.AddThing(Ball);
 end;
 
@@ -1513,7 +1587,7 @@ begin
         if InMelee(Th) then
         begin
           Hear(Th, 'claw');
-          FPlayer.Damage((Rnd mod 8 + 1) * 3, AsI32(Int64(Th.X) * 65536), AsI32(Int64(Th.Y) * 65536), Th);
+          FPlayer.Damage((Rnd mod 8 + 1) * 3, AsI32(Int64(Th.X) * 65536 + Th.XFrac), AsI32(Int64(Th.Y) * 65536 + Th.YFrac), Th);
         end
         else
         begin
@@ -1524,13 +1598,13 @@ begin
         if InMelee(Th) then
         begin
           Hear(Th, 'claw');
-          FPlayer.Damage((Rnd mod 8 + 1) * 3, AsI32(Int64(Th.X) * 65536), AsI32(Int64(Th.Y) * 65536), Th);
+          FPlayer.Damage((Rnd mod 8 + 1) * 3, AsI32(Int64(Th.X) * 65536 + Th.XFrac), AsI32(Int64(Th.Y) * 65536 + Th.YFrac), Th);
         end;
       5, 6:
         if InMelee(Th) then
         begin
           Hear(Th, 'claw');
-          FPlayer.Damage((Rnd mod 8 + 1) * 3, AsI32(Int64(Th.X) * 65536), AsI32(Int64(Th.Y) * 65536), Th);
+          FPlayer.Damage((Rnd mod 8 + 1) * 3, AsI32(Int64(Th.X) * 65536 + Th.XFrac), AsI32(Int64(Th.Y) * 65536 + Th.YFrac), Th);
         end
         else if Th.Kind = 6 then
         begin
@@ -1570,39 +1644,241 @@ begin
   end;
 end;
 
-procedure TEnemies.FlySkull(Th: TMapThing);
-var
-  Px, Py, Nx, Ny: Integer;
-  Hit: TLine;
+procedure TEnemies.FaceSkull(Th: TMapThing);
 begin
-  if (FPlayer = nil) or (FPlayer.Health <= 0) then
+  // S_SKULL_ATK1 is A_FaceTarget for 10 tics. The charge starts the tic that
+  // state ends, and the first step is the tic after that.
+  Th.JustAttacked := True;
+  Th.Ai := 8;
+  Th.Tics := 10;
+end;
+
+procedure TEnemies.LaunchSkull(Th: TMapThing);
+var
+  Sx, Sy, Ax, Ay, Z, Tz, Steps: Integer;
+  Dx, Dy, Dist, Rise: Int64;
+  Ang: Cardinal;
+begin
+  // A_SkullAttack sets the momentum once. The soul keeps that line until a
+  // wall stops it; it does not home in on the player every tic.
+  Th.JustAttacked := True;
+  Th.Ai := 5;
+  Sx := AsI32(Int64(Th.X) * 65536 + Th.XFrac);
+  Sy := AsI32(Int64(Th.Y) * 65536 + Th.YFrac);
+  if (Th.Target <> nil) and (not Th.Target.Dead) and (Th.Target.Health > 0) then
   begin
-    Th.Ai := 2;
-    Exit;
-  end;
-  Px := PlayerX;
-  Py := PlayerY;
-  Th.Angle := Degrees(Th.X, Th.Y, Px, Py);
-  Nx := Th.X + (20 * FineCos(BamOf(Th.Angle))) div 65536;
-  Ny := Th.Y + (20 * FineSin(BamOf(Th.Angle))) div 65536;
-  if (Abs(Nx - Px) < 30) and (Abs(Ny - Py) < 30) then
+    Ax := AsI32(Int64(Th.Target.X) * 65536 + Th.Target.XFrac);
+    Ay := AsI32(Int64(Th.Target.Y) * 65536 + Th.Target.YFrac);
+    Tz := ThingBaseZ(FWorld, Th.Target);
+    if Th.Target.BodyHeight > 0 then
+      Tz := Tz + Th.Target.BodyHeight div 2
+    else
+      Tz := Tz + 28 * 65536;
+  end
+  else if FPlayer <> nil then
   begin
-    FPlayer.Damage((Rnd mod 8 + 1) * 3, AsI32(Int64(Th.X) * 65536), AsI32(Int64(Th.Y) * 65536), Th);
-    Th.Ai := 2;
+    Ax := FPlayer.X;
+    Ay := FPlayer.Y;
+    Tz := FPlayer.Z + 28 * 65536;
+  end
+  else
     Exit;
-  end;
-  if Blocked(Th, Nx, Ny, Hit) then
-    Th.Ai := 2
+  Ang := AngleTo(Sx, Sy, Ax, Ay);
+  Th.MomX := FixedMul(20 * 65536, FineCos(Ang));
+  Th.MomY := FixedMul(20 * 65536, FineSin(Ang));
+  Dx := Abs(Int64(Ax) - Sx);
+  Dy := Abs(Int64(Ay) - Sy);
+  if Dx < Dy then
+    Dist := Dx + Dy - (Dx div 2)
+  else
+    Dist := Dx + Dy - (Dy div 2);
+  Steps := Integer(Dist div (20 * 65536));
+  if Steps < 1 then
+    Steps := 1;
+  if Th.HasZ then
+    Z := Th.Z
   else
   begin
+    Z := ThingBaseZ(FWorld, Th);
+    Th.HasZ := True;
+    Th.Z := Z;
+  end;
+  Rise := Int64(Tz) - Z;
+  if Rise >= 0 then
+    Th.MomZ := Integer(Rise div Steps)
+  else
+    Th.MomZ := -Integer(((-Rise) + Steps - 1) div Steps);
+end;
+
+procedure TEnemies.FlySkull(Th: TMapThing);
+var
+  Ox, Oy, Fx, Fy, Nx, Ny, FloorZ, CeilZ, H, I, Dmg: Integer;
+  XMove, YMove, StepX, StepY: Integer;
+  Landed, HitNow: Boolean;
+  Hit: TLine;
+  Sub: TSubsector;
+  Other, Saved: TMapThing;
+
+  procedure Land;
+  begin
+    Th.MomX := 0;
+    Th.MomY := 0;
+    Th.MomZ := 0;
+    // The charge ends in the spawn state. A_Look clears the threshold and
+    // picks up whoever last made a noise, which is the player here.
+    Th.Threshold := 0;
+    Th.Target := nil;
+    Th.Ai := 2;
+    Chase(Th);
+    if Th.Ai = 2 then
+      Th.Tics := RunPeriod(Th.ThingType) - 1;
+  end;
+
+  procedure Rise;
+  begin
+    if not Th.HasZ then
+    begin
+      Th.HasZ := True;
+      Th.Z := ThingBaseZ(FWorld, Th);
+    end;
+    Th.Z := AsI32(Int64(Th.Z) + Th.MomZ);
+    FloorZ := 0;
+    CeilZ := 0;
+    Sub := FWorld.PointInSubsector(AsI32(Int64(Th.X) * 65536 + Th.XFrac), AsI32(Int64(Th.Y) * 65536 + Th.YFrac));
+    if (Sub <> nil) and (Sub.Sector <> nil) then
+    begin
+      FloorZ := Sub.Sector.FloorHeight;
+      CeilZ := Sub.Sector.CeilingHeight;
+    end;
+    H := Th.BodyHeight;
+    if H <= 0 then
+      H := 56 * 65536;
+    if Th.Z <= FloorZ then
+    begin
+      if Th.MomZ < 0 then
+        Th.MomZ := 0;
+      Th.Z := FloorZ;
+      Th.MomZ := -Th.MomZ;
+    end
+    else if Int64(Th.Z) + H > CeilZ then
+    begin
+      if Th.MomZ > 0 then
+        Th.MomZ := 0;
+      Th.Z := CeilZ - H;
+      Th.MomZ := -Th.MomZ;
+    end;
+  end;
+
+begin
+  // A blocked charge keeps SKULLFLY for one more tic with no momentum.
+  // That next tic is the one that goes back to the chase and picks a new dir.
+  if (Th.MomX = 0) and (Th.MomY = 0) then
+  begin
+    Land;
+    Exit;
+  end;
+  XMove := Th.MomX;
+  YMove := Th.MomY;
+  if XMove > 30 * 65536 then
+    XMove := 30 * 65536
+  else if XMove < -30 * 65536 then
+    XMove := -30 * 65536;
+  if YMove > 30 * 65536 then
+    YMove := 30 * 65536
+  else if YMove < -30 * 65536 then
+    YMove := -30 * 65536;
+  Landed := False;
+  Ox := AsI32(Int64(Th.X) * 65536 + Th.XFrac);
+  Oy := AsI32(Int64(Th.Y) * 65536 + Th.YFrac);
+  while (XMove <> 0) or (YMove <> 0) do
+  begin
+    if (XMove > 15 * 65536) or (YMove > 15 * 65536) then
+    begin
+      StepX := XMove div 2;
+      StepY := YMove div 2;
+      XMove := StepX;
+      YMove := StepY;
+    end
+    else
+    begin
+      StepX := XMove;
+      StepY := YMove;
+      XMove := 0;
+      YMove := 0;
+    end;
+    Fx := AsI32(Int64(Ox) + StepX);
+    Fy := AsI32(Int64(Oy) + StepY);
+    HitNow := False;
+    if not Landed and (FPlayer <> nil) and (FPlayer.Health > 0) and
+      (Abs(Int64(Fx) - FPlayer.X) < Int64(Th.Radius) + 16 * 65536) and
+      (Abs(Int64(Fy) - FPlayer.Y) < Int64(Th.Radius) + 16 * 65536) then
+    begin
+      FPlayer.Damage((Rnd mod 8 + 1) * 3, Ox, Oy, Th);
+      Land;
+      Landed := True;
+      HitNow := True;
+    end;
+    if not Landed then
+      for I := 0 to FWorld.ThingCount - 1 do
+      begin
+        Other := FWorld.ThingAt(I);
+        if (Other = nil) or (Other = Th) or (Other.FrameUse = -2) or ((Other.ActorFlags and 7) = 0) then
+          Continue;
+        if not InThingBlocks(Fx, Fy, Th.Radius,
+          AsI32(Int64(Other.X) * 65536 + Other.XFrac),
+          AsI32(Int64(Other.Y) * 65536 + Other.YFrac)) then
+          Continue;
+        if (Abs(Int64(Fx) - (Int64(Other.X) * 65536 + Other.XFrac)) < Int64(Th.Radius) + Other.Radius) and
+          (Abs(Int64(Fy) - (Int64(Other.Y) * 65536 + Other.YFrac)) < Int64(Th.Radius) + Other.Radius) then
+        begin
+          Dmg := (Rnd mod 8 + 1) * 3;
+          if Other.Health > 0 then
+          begin
+            // P_DamageMobj credits the charging skull, not whoever it chased.
+            Saved := Th.Source;
+            Th.Source := Th;
+            Blast(Other, Th, Dmg);
+            Th.Source := Saved;
+          end;
+          Land;
+          Landed := True;
+          HitNow := True;
+          Break;
+        end;
+      end;
+    if HitNow then
+    begin
+      Ox := AsI32(Int64(Th.X) * 65536 + Th.XFrac);
+      Oy := AsI32(Int64(Th.Y) * 65536 + Th.YFrac);
+      Continue;
+    end;
+    Nx := Integer(Int64(Fx) div 65536);
+    Ny := Integer(Int64(Fy) div 65536);
+    Th.StepFX := Integer(Int64(Fx) - Int64(Nx) * 65536);
+    Th.StepFY := Integer(Int64(Fy) - Int64(Ny) * 65536);
+    Th.StepDir := 0;
+    if Blocked(Th, Nx, Ny, Hit) then
+    begin
+      Th.StepDir := -1;
+      Th.MomX := 0;
+      Th.MomY := 0;
+      Continue;
+    end;
+    Th.StepDir := -1;
     Th.X := Nx;
     Th.Y := Ny;
+    Th.XFrac := Th.StepFX;
+    Th.YFrac := Th.StepFY;
+    Ox := Fx;
+    Oy := Fy;
   end;
+  if not Landed then
+    Rise;
 end;
 
 procedure TEnemies.Chase(Th: TMapThing);
 var
-  Px, Py, Far, Chance, Nx, Ny, Ox, Oy: Integer;
+  Chance, Nx, Ny, Ox, Oy: Integer;
   Ax, Ay, Dx, Dy, Span: Int64;
   Aim: TMapThing;
   CanShoot: Boolean;
@@ -1649,14 +1925,6 @@ begin
     NewDir(Th);
     Exit;
   end;
-  Px := PlayerX;
-  Py := PlayerY;
-  Far := Dist(Th.X, Th.Y, Px, Py);
-  if (Th.Kind = 7) and Sees(Th) and (Far < 512) then
-  begin
-    Th.Ai := 5;
-    Exit;
-  end;
   if ((Th.Kind = 3) or (Th.Kind = 4) or (Th.Kind = 5) or (Th.Kind = 6)) and
     InMelee(Th) and Sees(Th) then
   begin
@@ -1674,7 +1942,7 @@ begin
   if (Th.Target <> nil) and (not Th.Target.Dead) and (Th.Target.Health > 0) then
     Aim := Th.Target;
   CanShoot := False;
-  if (Th.Kind <> 4) and (Th.Kind <> 7) and (Th.MoveCount = 0) then
+  if (Th.Kind <> 4) and (Th.MoveCount = 0) then
   begin
     if Aim <> nil then
       CanShoot := SeesThing(Th, Aim)
@@ -1689,7 +1957,10 @@ begin
     begin
       Th.JustHit := False;
       Th.JustAttacked := True;
-      EnterAttack(Th);
+      if Th.Kind = 7 then
+        FaceSkull(Th)
+      else
+        EnterAttack(Th);
       Exit;
     end;
     if Th.Reaction = 0 then
@@ -1720,12 +1991,18 @@ begin
         Chance := 0
       else
         Chance := Integer(Span shr 16);
+      // Lost soul: vanilla halves the distance before the 200 cap.
+      if Th.Kind = 7 then
+        Chance := Chance shr 1;
       if Chance > 200 then
         Chance := 200;
       if Rnd >= Chance then
       begin
         Th.JustAttacked := True;
-        EnterAttack(Th);
+        if Th.Kind = 7 then
+          FaceSkull(Th)
+        else
+          EnterAttack(Th);
         Exit;
       end;
     end;
@@ -1897,6 +2174,70 @@ begin
       Boom := True;
     end;
   end;
+  // A mancubus shot moves 20 units. The full step lands past a thin wall, so
+  // the destination box never touches it. Vanilla splits that step and the
+  // first half still crosses the wall.
+  if not Boom and (not Th.FromPlayer) and
+    ((Th.MomX > 15 * 65536) or (Th.MomY > 15 * 65536)) then
+  begin
+    Rad := Th.Radius;
+    if Rad <= 0 then
+      Rad := 6 * 65536;
+    Ex := Int64(Th.X) * 65536 + Th.XFrac + Th.MomX div 2;
+    Ey := Int64(Th.Y) * 65536 + Th.YFrac + Th.MomY div 2;
+    Bx := AsI32(Ex);
+    By := AsI32(Ey);
+    for I := 0 to FWorld.ThingCount - 1 do
+    begin
+      Other := FWorld.ThingAt(I);
+      if (Other = nil) or (Other = Th) or (Other = Th.Source) then
+        Continue;
+      if Other.Dead or (Other.Health <= 0) or ((Other.ActorFlags and 4) = 0) then
+        Continue;
+      if Other.Radius <= 0 then
+        Continue;
+      Ax := AsI32(Int64(Other.X) * 65536 + Other.XFrac);
+      Ay := AsI32(Int64(Other.Y) * 65536 + Other.YFrac);
+      Along := Other.Radius + Rad;
+      if (Abs(Int64(Bx) - Ax) >= Along) or (Abs(Int64(By) - Ay) >= Along) then
+        Continue;
+      if Other.HasZ then
+        BaseZ := Other.Z
+      else
+      begin
+        Sub := FWorld.PointInSubsector(Ax, Ay);
+        if (Sub = nil) or (Sub.Sector = nil) then
+          BaseZ := 0
+        else
+          BaseZ := Sub.Sector.FloorHeight;
+      end;
+      Tall := Other.BodyHeight;
+      if Tall <= 0 then
+        Tall := 56 * 65536;
+      if (OldZ > BaseZ + Tall) or (OldZ + 8 * 65536 < BaseZ) then
+        Continue;
+      if (Th.Source <> nil) and (Other.ThingType = Th.Source.ThingType) and
+        (Other.ThingType <> 0) then
+      begin
+        Boom := True;
+        Break;
+      end;
+      Blast(Other, Th, Th.MissileDmg * (Rnd mod 8 + 1));
+      Boom := True;
+      Break;
+    end;
+    if not Boom then
+    for I := 0 to FWorld.LineCount - 1 do
+    begin
+      Ln := FWorld.LineAt(I);
+      if Ln.BackSector <> nil then
+        Continue;
+      if not BoxStraddles(Bx, By, Rad, Ln) then
+        Continue;
+      Boom := True;
+      Break;
+    end;
+  end;
   if not Boom then
   begin
   Slack := 64 * 65536;
@@ -1904,27 +2245,8 @@ begin
   Ey := Int64(Th.Y) * 65536 + Th.YFrac + Th.MomY;
   NX := Integer(Ex div 65536);
   NY := Integer(Ey div 65536);
-  Best := -1;
-  Ax := AsI32(Int64(OldX) * 65536 + Th.XFrac);
-  Ay := AsI32(Int64(OldY) * 65536 + Th.YFrac);
   Bx := AsI32(Ex);
   By := AsI32(Ey);
-  for I := 0 to FWorld.LineCount - 1 do
-  begin
-    Ln := FWorld.LineAt(I);
-    if not HitLine(Ax, Ay, Bx, By, Ln, Along) then
-      Continue;
-    if (Along <= 1024) or (Along >= 65536 - 1024) then
-      Continue;
-    ZAt := AsI32(Int64(Th.Z) + (Int64(Th.MomZ) * Along) div 65536);
-    if not MissileBlocked(Ln, ZAt) then
-      Continue;
-    if (Best < 0) or (Along < Best) then
-      Best := Along;
-  end;
-  if Best >= 0 then
-    Boom := True
-  else
   begin
     Rad := Th.Radius;
     if Rad <= 0 then
@@ -2107,7 +2429,7 @@ begin
       end;
     end;
     if (Sub = nil) or (Sub.Sector = nil) or (Th.Z <= FloorZ) or
-      (Th.Z > CeilZ) or not Sight(OldX, OldY, Th.X, Th.Y) then
+      (Int64(Th.Z) + Th.BodyHeight > CeilZ) or not Sight(OldX, OldY, Th.X, Th.Y) then
       Boom := True;
   end;
   if Boom then
@@ -2494,7 +2816,14 @@ begin
       Dist := 0;
     Dist := Dist shr 16;
     if (Dist < Damage) and (FPlayer.Health > 0) then
-      FPlayer.Damage(Damage - Integer(Dist), Sx, Sy, Spot.Source);
+      // A_Explode credits thing->target: the skull that shot the barrel.
+      // A rocket keeps the shooter in Source. With neither, the bomb itself.
+      if Spot.Source <> nil then
+        FPlayer.Damage(Damage - Integer(Dist), Sx, Sy, Spot.Source)
+      else if Spot.Target <> nil then
+        FPlayer.Damage(Damage - Integer(Dist), Sx, Sy, Spot.Target)
+      else
+        FPlayer.Damage(Damage - Integer(Dist), Sx, Sy, Spot);
   end;
   // P_RadiusAttack walks blocks from low Y to high Y, and each row from low X
   // to high X. Kill jitter follows that order.
@@ -2547,7 +2876,8 @@ end;
 
 procedure TEnemies.RunAction(Th: TMapThing; Action: Integer);
 var
-  Px, Py: Integer;
+  Px, Py, Keep: Integer;
+  GiveUp: Boolean;
 begin
   if Th = nil then
     Exit;
@@ -2571,6 +2901,28 @@ begin
         Hear(Th, 'shotgn');
         Hitscan(Th, 1);
       end;
+    ACT_CPosRefire, ACT_SpidRefire:
+      begin
+        // A_CPosRefire / A_SpidRefire. The player has no mobj, so a burst
+        // aimed at him keeps a nil target and the sight test uses LookSight.
+        if (Th.Target <> nil) and (not Th.Target.Dead) and (Th.Target.Health > 0) then
+          Th.Angle := Degrees(Th.X, Th.Y, Th.Target.X, Th.Target.Y)
+        else if (FPlayer <> nil) and (FPlayer.Health > 0) then
+          Th.Angle := Degrees(Th.X, Th.Y, Px, Py);
+        if Action = ACT_SpidRefire then
+          Keep := 10
+        else
+          Keep := 40;
+        if Rnd < Keep then
+          Exit;
+        GiveUp := True;
+        if (Th.Target <> nil) and (not Th.Target.Dead) and (Th.Target.Health > 0) then
+          GiveUp := not SeesThing(Th, Th.Target)
+        else if (Th.Target = nil) and (FPlayer <> nil) and (FPlayer.Health > 0) then
+          GiveUp := not LookSight(Th);
+        if GiveUp then
+          SetState(Th, SeeStateOf(Th.ThingType));
+      end;
     ACT_TroopAttack:
       begin
         if (Th.Target <> nil) and (not Th.Target.Dead) and (Th.Target.Health > 0) then
@@ -2582,9 +2934,9 @@ begin
           Hear(Th, 'claw');
           if (Th.Target <> nil) and (not Th.Target.Dead) and (Th.Target.Health > 0) then
             FPlayer.Strike(Th.Target, (Rnd mod 8 + 1) * 3,
-              AsI32(Int64(Th.X) * 65536), AsI32(Int64(Th.Y) * 65536), Th)
+              AsI32(Int64(Th.X) * 65536 + Th.XFrac), AsI32(Int64(Th.Y) * 65536 + Th.YFrac), Th)
           else
-            FPlayer.Damage((Rnd mod 8 + 1) * 3, AsI32(Int64(Th.X) * 65536), AsI32(Int64(Th.Y) * 65536), Th);
+            FPlayer.Damage((Rnd mod 8 + 1) * 3, AsI32(Int64(Th.X) * 65536 + Th.XFrac), AsI32(Int64(Th.Y) * 65536 + Th.YFrac), Th);
         end
         else
         begin
@@ -2601,7 +2953,26 @@ begin
       if InMelee(Th) then
       begin
         Hear(Th, 'claw');
-        FPlayer.Damage((Rnd mod 8 + 1) * 3, AsI32(Int64(Th.X) * 65536), AsI32(Int64(Th.Y) * 65536), Th);
+        FPlayer.Damage((Rnd mod 8 + 1) * 3, AsI32(Int64(Th.X) * 65536 + Th.XFrac), AsI32(Int64(Th.Y) * 65536 + Th.YFrac), Th);
+      end;
+    ACT_FatRaise:
+      Hear(Th, 'manatk');
+    ACT_FatAttack1:
+      begin
+        // A_FatAttack1: both shots aim at the target. The second yaws by FATSPREAD.
+        SpawnBall(Th, 'MANF', 20, 8, 0, 0);
+        SpawnBall(Th, 'MANF', 20, 8, 0, $8000000);
+      end;
+    ACT_FatAttack2:
+      begin
+        SpawnBall(Th, 'MANF', 20, 8, 0, 0);
+        SpawnBall(Th, 'MANF', 20, 8, 0, -$10000000);
+      end;
+    ACT_FatAttack3:
+      begin
+        // FATSPREAD/2 either side of the aim.
+        SpawnBall(Th, 'MANF', 20, 8, 0, -$4000000);
+        SpawnBall(Th, 'MANF', 20, 8, 0, $4000000);
       end;
     ACT_Explode: RadiusAttack(Th, 128);
     ACT_Fall: Th.ActorFlags := Th.ActorFlags and not 2;
@@ -2725,12 +3096,15 @@ begin
       AsI32(Int64(Nx) + Th.Radius), AsI32(Int64(Ny) + Th.Radius));
     while FWorld.NextBoxLine(Walk, Ln) do
     begin
-      if (Ln.Special <> 4) and (Ln.Special <> 10) and (Ln.Special <> 88) then
+      if (Ln.Special <> 4) and (Ln.Special <> 10) and (Ln.Special <> 88) and
+        (Ln.Special <> 39) and (Ln.Special <> 97) and (Ln.Special <> 125) and
+        (Ln.Special <> 126) then
         Continue;
       if not BoxStraddles(Nx, Ny, Th.Radius, Ln) then
         Continue;
       if SideOf(Ox, Oy, Ln) <> SideOf(Nx, Ny, Ln) then
-        FSpecials.MonsterCross(Ln);
+        if FSpecials.MonsterCross(Ln, Th, SideOf(Ox, Oy, Ln)) then
+          Break;
     end;
   end;
   // A corpse sliding off a step keeps its momentum. Friction starts only
@@ -2755,6 +3129,38 @@ begin
   end;
 end;
 
+procedure TEnemies.Fall(Th: TMapThing);
+var
+  FloorH, Z, Fx, Fy: Integer;
+const
+  GRAVITY = 65536;
+begin
+  if (Th = nil) or (FWorld = nil) or Th.Floats or not Th.HasZ then
+    Exit;
+  if (Th.Ai = 4) or (Th.Ai = 7) or (Th.Ai = 5) then
+    Exit;
+  if (Th.ActorFlags and $200) <> 0 then
+    Exit;
+  Fx := AsI32(Int64(Th.X) * 65536 + Th.XFrac);
+  Fy := AsI32(Int64(Th.Y) * 65536 + Th.YFrac);
+  FloorH := BoxFloor(FWorld, Fx, Fy, Th.Radius);
+  Z := AsI32(Int64(Th.Z) + Th.MomZ);
+  if Z <= FloorH then
+  begin
+    if Th.MomZ < 0 then
+      Th.MomZ := 0;
+    Th.Z := FloorH;
+  end
+  else
+  begin
+    Th.Z := Z;
+    if Th.MomZ = 0 then
+      Th.MomZ := -2 * GRAVITY
+    else
+      Th.MomZ := Th.MomZ - GRAVITY;
+  end;
+end;
+
 procedure TEnemies.ApplyPain(Th: TMapThing);
 var
   St, Roll: Integer;
@@ -2769,6 +3175,8 @@ begin
   if (St > 0) and (Roll < PainChanceOf(Th.ThingType)) then
   begin
     Th.JustHit := True;
+    if Th.Ai = 8 then
+      Th.Ai := 2;
     SetState(Th, St);
   end
   else if Th.Ai = 1 then
@@ -2881,10 +3289,21 @@ begin
       FlySkull(Th);
       Continue;
     end;
+    if Th.Ai = 8 then
+    begin
+      if (Th.MomX <> 0) or (Th.MomY <> 0) then
+        Drift(Th);
+      Dec(Th.Tics);
+      if Th.Tics <= 0 then
+        LaunchSkull(Th);
+      Continue;
+    end;
     if (Th.Ai = 4) or (Th.Ai = 7) then
       Continue;
     if (Th.MomX <> 0) or (Th.MomY <> 0) then
       Drift(Th);
+    if not Th.Floats then
+      Fall(Th);
     if Th.State > 0 then
     begin
       FUsed := False;

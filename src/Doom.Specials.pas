@@ -28,11 +28,12 @@ type
     destructor Destroy; override;
     procedure Tick;
     procedure TickLights;
+    procedure TouchPlayer;
     procedure Use;
     procedure Cross(OldX, OldY: Integer);
     procedure Shoot(Ln: TLine);
     function MonsterUse(Ln: TLine): Boolean;
-    procedure MonsterCross(Ln: TLine);
+    function MonsterCross(Ln: TLine; Th: TMapThing; OldSide: Integer): Boolean;
     procedure SpawnMap;
   private
     FWorld: TWorld;
@@ -51,6 +52,7 @@ type
     function RaiseDest(Sec: TSector): Integer;
     function MinLight(Sec: TSector; MaxLight: Integer): Integer;
     function MaxLight(Sec: TSector): Integer;
+    function SectorClear(Sec: TSector): Boolean;
     function Settle(Sec: TSector; Crush: Boolean): Boolean;
     function MovePlane(Sec: TSector; Speed, Dest, FloorOrCeil, Direction: Integer; Crush: Boolean): Integer;
     function SpawnDoor(Sec: TSector; Kind: Integer; Reverse: Boolean): Boolean;
@@ -75,6 +77,7 @@ type
     procedure UseSpecial(Ln: TLine; Side: Integer);
     procedure CrossSpecial(Ln: TLine; Side: Integer);
     procedure Teleport(Ln: TLine; Side: Integer);
+    function TeleportThing(Th: TMapThing; Ln: TLine): Boolean;
     procedure TouchKeys;
     procedure TouchItems;
     function HitLine(X1, Y1, X2, Y2: Integer; Ln: TLine; out Along: Integer): Boolean;
@@ -86,7 +89,7 @@ type
 implementation
 
 uses
-  System.SysUtils, Doom.Compat, Doom.Tables, Doom.Sound, Doom.Rng;
+  System.SysUtils, Doom.Compat, Doom.Tables, Doom.Sound, Doom.Rng, Doom.Attack;
 
 const
   VDOORSPEED = 2 * 65536;
@@ -399,17 +402,100 @@ begin
   end;
 end;
 
+function TSpecials.SectorClear(Sec: TSector): Boolean;
+var
+  I, N, Xl, Xh, Yl, Yh, Bx, By, Lft, Rgt, Bot, Top: Integer;
+  Fl, Cl, OpenTop, OpenBot, Rad, BoxL, BoxR, BoxB, BoxT: Integer;
+  Fx, Fy: Int64;
+  Ln: TLine;
+  Th: TMapThing;
+  Sub: TSubsector;
+begin
+  Result := True;
+  if (Sec = nil) or (Sec.Lines = nil) or (Sec.Lines.Count = 0) then
+    Exit;
+  Lft := MaxInt;
+  Bot := MaxInt;
+  Rgt := -MaxInt;
+  Top := -MaxInt;
+  for I := 0 to Sec.Lines.Count - 1 do
+  begin
+    Ln := Sec.Lines[I];
+    if (Ln = nil) or (Ln.V1 = nil) or (Ln.V2 = nil) then
+      Continue;
+    if Ln.V1.X < Lft then Lft := Ln.V1.X;
+    if Ln.V2.X < Lft then Lft := Ln.V2.X;
+    if Ln.V1.X > Rgt then Rgt := Ln.V1.X;
+    if Ln.V2.X > Rgt then Rgt := Ln.V2.X;
+    if Ln.V1.Y < Bot then Bot := Ln.V1.Y;
+    if Ln.V2.Y < Bot then Bot := Ln.V2.Y;
+    if Ln.V1.Y > Top then Top := Ln.V1.Y;
+    if Ln.V2.Y > Top then Top := Ln.V2.Y;
+  end;
+  FWorld.MapBlock(Lft - 32 * 65536, Bot - 32 * 65536, Xl, Yl);
+  FWorld.MapBlock(Rgt + 32 * 65536, Top + 32 * 65536, Xh, Yh);
+  if Xl < 0 then Xl := 0;
+  if Yl < 0 then Yl := 0;
+  for N := 0 to FWorld.ThingCount - 1 do
+  begin
+    Th := FWorld.ThingAt(N);
+    if (Th = nil) or (Th.Health <= 0) or ((Th.ActorFlags and 4) = 0) then
+      Continue;
+    Fx := ThingFixedX(Th);
+    Fy := ThingFixedY(Th);
+    if not FWorld.MapBlock(AsI32(Fx), AsI32(Fy), Bx, By) then
+      Continue;
+    if (Bx < Xl) or (Bx > Xh) or (By < Yl) or (By > Yh) then
+      Continue;
+    Rad := Th.Radius;
+    if Rad < 8 * 65536 then
+      Rad := 16 * 65536;
+    Sub := FWorld.PointInSubsector(AsI32(Fx), AsI32(Fy));
+    if (Sub = nil) or (Sub.Sector = nil) then
+      Continue;
+    Fl := Sub.Sector.FloorHeight;
+    Cl := Sub.Sector.CeilingHeight;
+    BoxL := AsI32(Fx - Rad);
+    BoxR := AsI32(Fx + Rad);
+    BoxB := AsI32(Fy - Rad);
+    BoxT := AsI32(Fy + Rad);
+    for I := 0 to FWorld.LineCount - 1 do
+    begin
+      Ln := FWorld.LineAt(I);
+      if BoxMiss(BoxL, BoxR, BoxB, BoxT, Ln) then
+        Continue;
+      if LineBlocksBox(BoxL, BoxR, BoxB, BoxT, Ln) <> -1 then
+        Continue;
+      if (Ln.BackSector = nil) or (Ln.FrontSector = nil) then
+        Continue;
+      Gap(Ln, OpenTop, OpenBot);
+      if OpenBot > Fl then
+        Fl := OpenBot;
+      if OpenTop < Cl then
+        Cl := OpenTop;
+    end;
+    if Int64(Cl) - Fl < Th.BodyHeight then
+      Exit(False);
+  end;
+end;
+
 function TSpecials.Settle(Sec: TSector; Crush: Boolean): Boolean;
 begin
   Result := True;
-  if (FPlayer = nil) or (Sec = nil) then
+  if Sec = nil then
     Exit;
-  if not FPlayer.NearSector(FWorld, Sec) then
-    Exit;
-  Result := FPlayer.ClipSector(FWorld, Sec.FloorHeight, Sec.CeilingHeight);
-  if Result or not Crush then
-    Exit;
-  Dec(FPlayer.Health, 10);
+  if (FPlayer <> nil) and FPlayer.NearSector(FWorld, Sec) then
+  begin
+    Result := FPlayer.ClipSector(FWorld, Sec.FloorHeight, Sec.CeilingHeight);
+    if not Result then
+    begin
+      if Crush then
+        Dec(FPlayer.Health, 10);
+      Exit;
+    end;
+  end;
+  if not SectorClear(Sec) then
+    Result := False;
 end;
 
 function TSpecials.MovePlane(Sec: TSector; Speed, Dest, FloorOrCeil, Direction: Integer; Crush: Boolean): Integer;
@@ -525,7 +611,11 @@ begin
   for I := 0 to FWorld.SectorCount - 1 do
   begin
     Sec := FWorld.SectorAt(I);
-    if (Sec.Tag = Ln.Tag) and SpawnDoor(Sec, Kind, Reverse) then
+    // EV_DoDoor leaves a sector alone while a door thinker is already on it.
+    // A second walk over a blaze line must not reverse the door that is opening.
+    if (Sec.Tag <> Ln.Tag) or (Sec.SpecialData <> nil) then
+      Continue;
+    if SpawnDoor(Sec, Kind, Reverse) then
       Result := True;
   end;
 end;
@@ -1214,7 +1304,19 @@ begin
       Dest := Door.TopHeight
     else
       Dest := Door.Sector.FloorHeight;
-    if MovePlane(Door.Sector, Door.Speed, Dest, 1, Door.Direction, False) <> 2 then
+    Res := MovePlane(Door.Sector, Door.Speed, Dest, 1, Door.Direction, False);
+    // T_VerticalDoor: a closing door that hits something reopens, except
+    // blaze close and close, which keep pressing down.
+    if (Door.Direction = -1) and (Res = 1) then
+    begin
+      if (Door.Kind <> VLD_BLAZECLOSE) and (Door.Kind <> VLD_CLOSE) then
+      begin
+        Door.Direction := 1;
+        PlaySfx('doropn');
+      end;
+      Exit;
+    end;
+    if Res <> 2 then
       Exit;
     if Door.Direction = 1 then
     begin
@@ -1261,7 +1363,8 @@ begin
       Dest := Plat.Low;
       Dir := -1;
     end;
-    if MovePlane(Plat.Sector, Plat.Speed, Dest, 0, Dir, False) = 2 then
+    Res := MovePlane(Plat.Sector, Plat.Speed, Dest, 0, Dir, False);
+    if Res = 2 then
     begin
       PlaySfx('pstop');
       if (Plat.Status = PLAT_DOWN) or (Plat.Kind = 1) then
@@ -1271,6 +1374,12 @@ begin
       end
       else
         Plat.Dead := True;
+    end
+    else if (Res = 1) and (Plat.Status = PLAT_UP) then
+    begin
+      Plat.Count := Plat.Wait;
+      Plat.Status := PLAT_DOWN;
+      PlaySfx('pstart');
     end;
     Exit;
   end;
@@ -1539,7 +1648,7 @@ begin
     115: begin Ok := DoDoor(Ln, VLD_BLAZEOPEN, False); Again := True; end;
     116: begin Ok := DoDoor(Ln, VLD_BLAZECLOSE, False); Again := True; end;
     62: begin Ok := DoPlatDown(Ln, False); Again := True; end;
-    120, 123: begin Ok := DoPlatDown(Ln, True); Again := True; end;
+    123: begin Ok := DoPlatDown(Ln, True); Again := True; end;
     45: begin Ok := DoFloor(Ln, DEST_HIGHEST, -1, 0, False); Again := True; end;
     60: begin Ok := DoFloor(Ln, DEST_LOWEST, -1, 0, False); Again := True; end;
     64: begin Ok := DoFloor(Ln, DEST_CEIL, 1, 0, False); Again := True; end;
@@ -1681,9 +1790,106 @@ begin
   Result := True;
 end;
 
-procedure TSpecials.MonsterCross(Ln: TLine);
+function TSpecials.TeleportThing(Th: TMapThing; Ln: TLine): Boolean;
+var
+  I, J, K, Reach: Integer;
+  DestX, DestY: Integer;
+  Dx, Dy: Int64;
+  Sec: TSector;
+  Dest, Other: TMapThing;
+  Sub: TSubsector;
+  Blocked: Boolean;
 begin
-  if (Ln = nil) or ((Ln.Special <> 4) and (Ln.Special <> 10) and (Ln.Special <> 88)) then
+  // EV_Teleport for a monster. Two fog spawns each draw one P_Random, in
+  // that order, before the angle and momentum are replaced.
+  Result := False;
+  if (Th = nil) or (Ln = nil) or (FWorld = nil) then
+    Exit;
+  for I := 0 to FWorld.SectorCount - 1 do
+  begin
+    Sec := FWorld.SectorAt(I);
+    if Sec.Tag <> Ln.Tag then
+      Continue;
+    for J := 0 to FWorld.ThingCount - 1 do
+    begin
+      Dest := FWorld.ThingAt(J);
+      if (Dest = nil) or (Dest.ThingType <> 14) then
+        Continue;
+      Sub := FWorld.PointInSubsector(Dest.X * 65536, Dest.Y * 65536);
+      if (Sub = nil) or (Sub.Sector <> Sec) then
+        Continue;
+      DestX := AsI32(Int64(Dest.X) * 65536 + Dest.XFrac);
+      DestY := AsI32(Int64(Dest.Y) * 65536 + Dest.YFrac);
+      Blocked := False;
+      if (FPlayer <> nil) and (FPlayer.Health > 0) then
+      begin
+        Dx := Abs(Int64(FPlayer.X) - DestX);
+        Dy := Abs(Int64(FPlayer.Y) - DestY);
+        Reach := Th.Radius + 16 * 65536;
+        if (Dx < Reach) and (Dy < Reach) then
+          Blocked := True;
+      end;
+      if not Blocked then
+        for K := 0 to FWorld.ThingCount - 1 do
+        begin
+          Other := FWorld.ThingAt(K);
+          if (Other = nil) or (Other = Th) or (Other.Health <= 0) or
+            ((Other.ActorFlags and 4) = 0) then
+            Continue;
+          Dx := Abs(Int64(Other.X) * 65536 + Other.XFrac - DestX);
+          Dy := Abs(Int64(Other.Y) * 65536 + Other.YFrac - DestY);
+          Reach := Th.Radius + Other.Radius;
+          if (Dx < Reach) and (Dy < Reach) then
+          begin
+            Blocked := True;
+            Break;
+          end;
+        end;
+      if Blocked then
+        Exit;
+      Th.X := Dest.X;
+      Th.Y := Dest.Y;
+      Th.XFrac := Dest.XFrac;
+      Th.YFrac := Dest.YFrac;
+      Th.HasZ := True;
+      Th.Z := Sec.FloorHeight;
+      Th.StandZ := Sec.FloorHeight;
+      Th.StandKnown := True;
+      Th.MomX := 0;
+      Th.MomY := 0;
+      Th.MomZ := 0;
+      Rnd;
+      PlaySfx('telept');
+      Rnd;
+      PlaySfx('telept');
+      Th.Angle := Dest.Angle;
+      Result := True;
+      Exit;
+    end;
+  end;
+end;
+
+function TSpecials.MonsterCross(Ln: TLine; Th: TMapThing; OldSide: Integer): Boolean;
+var
+  Spec: Integer;
+begin
+  Result := False;
+  if Ln = nil then
+    Exit;
+  Spec := Ln.Special;
+  if (Spec = 39) or (Spec = 97) or (Spec = 125) or (Spec = 126) then
+  begin
+    // Missiles never trip a walk teleport. The back of the line does not
+    // either, but a one-shot line is still used up.
+    if (Th = nil) or (Th.Ai = 4) or (Th.Ai = 7) then
+      Exit;
+    if OldSide = 0 then
+      Result := TeleportThing(Th, Ln);
+    if (Spec = 39) or (Spec = 125) then
+      Ln.Special := 0;
+    Exit;
+  end;
+  if (Spec <> 4) and (Spec <> 10) and (Spec <> 88) then
     Exit;
   CrossSpecial(Ln, 0);
 end;
@@ -1733,6 +1939,11 @@ begin
         Continue;
       FPlayer.Place(Th.X * 65536, Th.Y * 65536, Sec.FloorHeight, Sec.CeilingHeight,
         AsU32(Int64(Th.Angle) * $40000000 div 90));
+      FPlayer.PauseAfterTeleport;
+      // Two teleport fogs. Each spawn draws one P_Random, same as a monster.
+      Rnd;
+      PlaySfx('telept');
+      Rnd;
       PlaySfx('telept');
       Exit;
     end;
@@ -1970,54 +2181,117 @@ begin
           Give(FPlayer.Cells, FPlayer.MaxCell, 20);
           Msg := 'pegou a mochila';
         end;
-      2001, 82:
+      2001:
         begin
-          FPlayer.Owned[2] := True;
-          Give(FPlayer.Shells, FPlayer.MaxShell, 4);
-          FPlayer.SelectWeapon(2);
+          // P_GiveWeapon only raises the new gun. A second copy is ammo.
+          if not FPlayer.Owned[2] then
+          begin
+            FPlayer.Owned[2] := True;
+            Give(FPlayer.Shells, FPlayer.MaxShell, 4);
+            FPlayer.SelectWeapon(2);
+          end
+          else if FPlayer.Shells >= FPlayer.MaxShell then
+            Take := False
+          else
+            Give(FPlayer.Shells, FPlayer.MaxShell, 4);
           Msg := 'pegou a escopeta';
+          Snd := 'wpnup';
+        end;
+      82:
+        begin
+          if not FPlayer.Owned[8] then
+          begin
+            FPlayer.Owned[8] := True;
+            if (Th.ActorFlags and $20000) <> 0 then
+              Give(FPlayer.Shells, FPlayer.MaxShell, 4)
+            else
+              Give(FPlayer.Shells, FPlayer.MaxShell, 8);
+            FPlayer.SelectWeapon(8);
+          end
+          else if FPlayer.Shells >= FPlayer.MaxShell then
+            Take := False
+          else if (Th.ActorFlags and $20000) <> 0 then
+            Give(FPlayer.Shells, FPlayer.MaxShell, 4)
+          else
+            Give(FPlayer.Shells, FPlayer.MaxShell, 8);
+          Msg := 'pegou a super escopeta';
           Snd := 'wpnup';
         end;
       2002:
         begin
-          FPlayer.Owned[3] := True;
-          Give(FPlayer.Ammo, FPlayer.MaxClip, 10);
-          FPlayer.SelectWeapon(3);
+          if not FPlayer.Owned[3] then
+          begin
+            FPlayer.Owned[3] := True;
+            Give(FPlayer.Ammo, FPlayer.MaxClip, 10);
+            FPlayer.SelectWeapon(3);
+          end
+          else if FPlayer.Ammo >= FPlayer.MaxClip then
+            Take := False
+          else
+            Give(FPlayer.Ammo, FPlayer.MaxClip, 10);
           Msg := 'pegou a metralhadora';
           Snd := 'wpnup';
         end;
       2003:
         begin
-          FPlayer.Owned[4] := True;
-          // Placed launcher is two clips. A dropped one is a single clip.
-          if (Th.ActorFlags and $20000) <> 0 then
+          if not FPlayer.Owned[4] then
+          begin
+            FPlayer.Owned[4] := True;
+            // Placed launcher is two clips. A dropped one is a single clip.
+            if (Th.ActorFlags and $20000) <> 0 then
+              Give(FPlayer.Rockets, FPlayer.MaxRocket, 1)
+            else
+              Give(FPlayer.Rockets, FPlayer.MaxRocket, 2);
+            FPlayer.SelectWeapon(4);
+          end
+          else if FPlayer.Rockets >= FPlayer.MaxRocket then
+            Take := False
+          else if (Th.ActorFlags and $20000) <> 0 then
             Give(FPlayer.Rockets, FPlayer.MaxRocket, 1)
           else
             Give(FPlayer.Rockets, FPlayer.MaxRocket, 2);
-          FPlayer.SelectWeapon(4);
           Msg := 'pegou o lancador';
           Snd := 'wpnup';
         end;
       2004:
         begin
-          FPlayer.Owned[5] := True;
-          Give(FPlayer.Cells, FPlayer.MaxCell, 20);
-          FPlayer.SelectWeapon(5);
+          if not FPlayer.Owned[5] then
+          begin
+            FPlayer.Owned[5] := True;
+            Give(FPlayer.Cells, FPlayer.MaxCell, 20);
+            FPlayer.SelectWeapon(5);
+          end
+          else if FPlayer.Cells >= FPlayer.MaxCell then
+            Take := False
+          else
+            Give(FPlayer.Cells, FPlayer.MaxCell, 20);
           Msg := 'pegou o rifle de plasma';
           Snd := 'wpnup';
         end;
       2006:
         begin
-          FPlayer.Owned[6] := True;
-          Give(FPlayer.Cells, FPlayer.MaxCell, 40);
-          FPlayer.SelectWeapon(6);
+          if not FPlayer.Owned[6] then
+          begin
+            FPlayer.Owned[6] := True;
+            Give(FPlayer.Cells, FPlayer.MaxCell, 40);
+            FPlayer.SelectWeapon(6);
+          end
+          else if FPlayer.Cells >= FPlayer.MaxCell then
+            Take := False
+          else
+            Give(FPlayer.Cells, FPlayer.MaxCell, 40);
           Msg := 'pegou a BFG';
           Snd := 'wpnup';
         end;
       2005:
         begin
-          FPlayer.Owned[0] := True;
-          FPlayer.SelectWeapon(0);
+          if not FPlayer.Owned[0] then
+          begin
+            FPlayer.Owned[0] := True;
+            FPlayer.SelectWeapon(0);
+          end
+          else
+            Take := False;
           Msg := 'pegou a motosserra';
           Snd := 'wpnup';
         end;
@@ -2346,7 +2620,17 @@ begin
         Side.BottomTexture := Btn.OldName;
     end;
     FButtons.Delete(I);
-  end;
+    end;
+end;
+
+procedure TSpecials.TouchPlayer;
+begin
+  // P_TouchSpecialThing runs inside the player's move, before monsters shoot.
+  // A medikit underfoot must still be refused while health is full; the shot
+  // that drops health is collected on the next move, not in this same tic.
+  // A teleport freezes the player, and a bonus under the landing spot waits.
+  if (FPlayer = nil) or FPlayer.MovePaused or not FPlayer.Moved then
+    Exit;
   TouchKeys;
   TouchItems;
 end;

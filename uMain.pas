@@ -1194,7 +1194,7 @@ begin
   begin
     FPlayer.SetDemoMove(Fwd, Side, Turn, (Buttons and 1) <> 0);
     if (Buttons and 4) <> 0 then
-      FPlayer.SelectWeapon((Buttons shr 3) and 7);
+      FPlayer.SelectWeapon(FPlayer.NextWeapon((Buttons shr 3) and 7));
   end;
   if ((Buttons and 2) <> 0) and not FDemoUse then
     FUseEdge := True;
@@ -2281,7 +2281,7 @@ begin
   end;
   if (FPlayer <> nil) and (FHost <> nil) and (FHost.Gamestate = GS_LEVEL) and
     ((FMenu = nil) or not FMenu.Active) and (Length(Ch) = 1) and (Ch[1] >= '1') and (Ch[1] <= '7') then
-    FPlayer.SelectWeapon(Ord(Ch[1]) - Ord('1'));
+    FPlayer.SelectWeapon(FPlayer.NextWeapon(Ord(Ch[1]) - Ord('1')));
   if (FHost <> nil) and (FHost.Gamestate = GS_LEVEL) and ((FMenu = nil) or not FMenu.Active) then
     FeedCheat(Ch);
   if (K <> KEY_NONE) or (Ch <> '') then
@@ -2366,6 +2366,8 @@ begin
       end;
       FPlayer.Tick(FWorld, FHoldUp, FHoldDown, FHoldLeft, FHoldRight, FHoldFire, FHoldRun,
         FHoldStrafe, FHoldSideL, FHoldSideR);
+      if FSpecials <> nil then
+        FSpecials.TouchPlayer;
       if FStatus <> nil then
         FStatus.Ticker(FPlayer, FHoldFire);
       if FSpecials <> nil then

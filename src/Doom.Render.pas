@@ -332,6 +332,10 @@ begin
       end;
       if ((Flags and 4) <> 0) and (Health = 0) then
         Health := 20;
+      // Pickups are MF_SPECIAL with a 20-unit radius. The 16 default lets a
+      // lost soul fly through a backpack it should strike.
+      if ((Flags and 1) <> 0) and (Health = 0) then
+        Radius := 20 * 65536;
       Exit(True);
     end;
 end;

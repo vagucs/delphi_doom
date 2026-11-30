@@ -56,7 +56,7 @@ type
     MaxRocket: Integer;
     MaxCell: Integer;
     Weapon: Integer;
-    Owned: array[0..6] of Boolean;
+    Owned: array[0..8] of Boolean;
     function LevelTics: Integer;
     function SyncMomX: Integer;
     function SyncMomY: Integer;
@@ -71,8 +71,12 @@ type
     function ClipSector(World: TWorld; FloorH, CeilH: Integer): Boolean;
     function NearSector(World: TWorld; Sec: TSector): Boolean;
     procedure Place(NX, NY, FloorH, CeilH: Integer; NewAngle: Cardinal);
+    procedure PauseAfterTeleport;
+    function MovePaused: Boolean;
+    function Moved: Boolean;
     function Accepts(Options: Integer): Boolean;
     procedure SelectWeapon(Index: Integer);
+    function NextWeapon(Index: Integer): Integer;
     procedure SetDemoMove(Forward, Side, Turn: Integer; Fire: Boolean);
     procedure ClearDemoMove;
     procedure Strike(Th: TMapThing; Amount: Integer; OriginX: Integer = 0; OriginY: Integer = 0;
@@ -111,6 +115,10 @@ type
     FDemoTurn: Integer;
     FDemoFire: Boolean;
     FPushing: Boolean;
+    FMovePause: Integer;
+    FSkipTouch: Boolean;
+    FStartX: Integer;
+    FStartY: Integer;
     FMsg: string;
     FMsgTic: Integer;
     procedure ArmThings(World: TWorld);
@@ -126,7 +134,8 @@ type
     procedure FollowFloor(World: TWorld);
     procedure ApplyZ;
     procedure SectorFit(World: TWorld; PX, PY: Integer; out FloorZ, CeilZ: Integer);
-    procedure Shoot(World: TWorld; Accurate: Boolean; AimSlope: Integer);
+    procedure Shoot(World: TWorld; Accurate: Boolean; AimSlope: Integer;
+      Spread: Integer = 262144; SlopeJitter: Boolean = False);
     procedure HurtThing(Th: TMapThing);
     procedure WeaponTick(Fire: Boolean);
     procedure EnterGunStep(Held: Boolean);
@@ -260,6 +269,19 @@ const
       (Body: ''; Tics: 0; DoFire: False; Flash: ''; FlashTics: 0; Light: 0),
       (Body: ''; Tics: 0; DoFire: False; Flash: ''; FlashTics: 0; Light: 0)
     )
+  );
+  SSG_LEN = 10;
+  SSG_ATK: array[0..9] of TGunStep = (
+    (Body: 'SHT2A0'; Tics: 3; DoFire: False; Flash: ''; FlashTics: 0; Light: 0),
+    (Body: 'SHT2A0'; Tics: 7; DoFire: True; Flash: 'SHT2I0'; FlashTics: 9; Light: 1),
+    (Body: 'SHT2B0'; Tics: 7; DoFire: False; Flash: ''; FlashTics: 0; Light: 0),
+    (Body: 'SHT2C0'; Tics: 7; DoFire: False; Flash: ''; FlashTics: 0; Light: 0),
+    (Body: 'SHT2D0'; Tics: 7; DoFire: False; Flash: ''; FlashTics: 0; Light: 0),
+    (Body: 'SHT2E0'; Tics: 7; DoFire: False; Flash: ''; FlashTics: 0; Light: 0),
+    (Body: 'SHT2F0'; Tics: 7; DoFire: False; Flash: ''; FlashTics: 0; Light: 0),
+    (Body: 'SHT2G0'; Tics: 6; DoFire: False; Flash: ''; FlashTics: 0; Light: 0),
+    (Body: 'SHT2H0'; Tics: 6; DoFire: False; Flash: ''; FlashTics: 0; Light: 0),
+    (Body: 'SHT2A0'; Tics: 5; DoFire: False; Flash: ''; FlashTics: 0; Light: 0)
   );
 
 function SkillBitOf(Skill: Integer): Integer;
@@ -472,6 +494,22 @@ begin
   ViewZ := AsI32(Int64(Z) + FViewHeight);
 end;
 
+procedure TPlayer.PauseAfterTeleport;
+begin
+  // EV_Teleport sets reactiontime to 18. P_MovePlayer waits that out.
+  FMovePause := 18;
+end;
+
+function TPlayer.MovePaused: Boolean;
+begin
+  Result := FSkipTouch;
+end;
+
+function TPlayer.Moved: Boolean;
+begin
+  Result := (X <> FStartX) or (Y <> FStartY);
+end;
+
 function TPlayer.Accepts(Options: Integer): Boolean;
 begin
   Result := ((Options and FSkillBit) <> 0) and ((Options and 16) = 0);
@@ -484,6 +522,10 @@ end;
 
 procedure TPlayer.Damage(Amount, SrcX, SrcY: Integer; Attacker: TMapThing);
 begin
+  // P_DamageMobj returns while the target is already dead, so a later
+  // hit does not replace the killer the corpse turns to face.
+  if Health <= 0 then
+    Exit;
   if Attacker <> nil then
     FAttacker := Attacker;
   ApplyHit(Amount, SrcX, SrcY, True);
@@ -566,18 +608,26 @@ end;
 
 procedure TPlayer.SelectWeapon(Index: Integer);
 begin
-  if (Health <= 0) or (Index < 0) or (Index > 6) or (not Owned[Index]) or (Index = Weapon) then
+  if (Health <= 0) or (Index < 0) or (Index > 8) or (not Owned[Index]) or (Index = Weapon) then
     Exit;
   // A troca espera a arma descer. O numero so muda quando ela chega embaixo.
   FPending := Index;
   FCarryRefire := False;
 end;
 
+function TPlayer.NextWeapon(Index: Integer): Integer;
+begin
+  Result := Index;
+  // Doom II: the shotgun key brings up the super shotgun when it is owned.
+  if (Index = 2) and Owned[8] and (Weapon <> 8) then
+    Result := 8;
+end;
+
 function TPlayer.ShownAmmo: Integer;
 begin
   case Weapon of
     0: Result := 0;
-    2: Result := Shells;
+    2, 8: Result := Shells;
     4: Result := Rockets;
     5, 6: Result := Cells;
   else
@@ -590,6 +640,7 @@ begin
   case Weapon of
     0: Result := True;
     2: Result := Shells > 0;
+    8: Result := Shells >= 2;
     4: Result := Rockets > 0;
     5, 6: Result := Cells > 0;
   else
@@ -615,6 +666,14 @@ begin
         3: Result := 'SHTFA0';
       else
         Result := 'SHTGA0';
+      end;
+    8:
+      case Kind of
+        1: Result := 'SHT2B0';
+        2: Result := 'SHT2C0';
+        3: Result := 'SHT2I0';
+      else
+        Result := 'SHT2A0';
       end;
     3:
       case Kind of
@@ -761,7 +820,7 @@ begin
   MaxCell := 300;
   BonusCount := 0;
   Weapon := 1;
-  for I := 0 to 6 do
+  for I := 0 to 8 do
     Owned[I] := False;
   Owned[0] := True;
   Owned[1] := True;
@@ -1335,10 +1394,7 @@ begin
       Y := NY;
     end
     else
-    begin
       Slide(World, FMomX, FMomY);
-      Break;
-    end;
   end;
   if Z > FFloorZ then
     Exit;
@@ -1568,18 +1624,22 @@ begin
     Result := True;
 end;
 
-procedure TPlayer.Shoot(World: TWorld; Accurate: Boolean; AimSlope: Integer);
+procedure TPlayer.Shoot(World: TWorld; Accurate: Boolean; AimSlope: Integer;
+  Spread: Integer; SlopeJitter: Boolean);
 var
   Ang: Cardinal;
-  Dmg, StopZ: Integer;
+  Dmg, StopZ, Slope: Integer;
   Wall, StopLine: TLine;
   Hit: TMapThing;
 begin
   Dmg := 5 * ((RandByte mod 3) + 1);
   Ang := Angle;
   if not Accurate then
-    Ang := AsU32(Int64(Angle) + Int64(RandByte - RandByte) * 262144);
-  Hit := ShotThing(World, X, Y, Z, PLAYER_HEIGHT, Angle, Ang, MISSILERANGE, Wall, StopLine, StopZ, AimSlope);
+    Ang := AsU32(Int64(Angle) + Int64(RandByte - RandByte) * Spread);
+  Slope := AimSlope;
+  if SlopeJitter then
+    Slope := AsI32(Int64(Slope) + Int64(RandByte - RandByte) * 32);
+  Hit := ShotThing(World, X, Y, Z, PLAYER_HEIGHT, Angle, Ang, MISSILERANGE, Wall, StopLine, StopZ, Slope);
   if Hit <> nil then
   begin
     // Sangue e puff gastam os mesmos quatro P_Random. Barril e sem sangue, mas o puff conta.
@@ -1606,7 +1666,8 @@ function RefireFrame(Weapon, Step: Integer): Boolean;
 begin
   Result := ((Weapon = 0) and (Step = 4)) or ((Weapon = 1) and (Step = 3)) or
     ((Weapon = 2) and (Step = 8)) or ((Weapon = 5) and (Step = 1)) or
-    ((Weapon = 6) and (Step = 3));
+    ((Weapon = 6) and (Step = 3)) or
+    ((Weapon = 8) and ((Step = 8) or (Step = 9)));
 end;
 
 procedure TPlayer.EnterGunStep(Held: Boolean);
@@ -1615,9 +1676,12 @@ var
   St: TGunStep;
 begin
   W := Weapon;
-  if (W < 0) or (W > 6) then
+  if (W < 0) or ((W > 6) and (W <> 8)) then
     W := 1;
-  N := GUN_LEN[W];
+  if W = 8 then
+    N := SSG_LEN
+  else
+    N := GUN_LEN[W];
   while True do
   begin
     if FWeaponStep >= N then
@@ -1640,6 +1704,8 @@ begin
         FCarryRefire := Held;
         if Owned[5] and (Cells <> 0) then
           FPending := 5
+        else if Owned[8] and (Shells > 2) then
+          FPending := 8
         else if Owned[3] and (Ammo <> 0) then
           FPending := 3
         else if Owned[2] and (Shells <> 0) then
@@ -1662,7 +1728,30 @@ begin
         FRefire := 0;
       Exit;
     end;
-    St := GUN_ATK[W, FWeaponStep];
+    if (W = 8) and (FWeaponStep = 3) and (Shells < 2) then
+    begin
+      FCarryRefire := Held;
+      if Owned[5] and (Cells <> 0) then
+        FPending := 5
+      else if Owned[3] and (Ammo <> 0) then
+        FPending := 3
+      else if Owned[2] and (Shells <> 0) then
+        FPending := 2
+      else if Ammo <> 0 then
+        FPending := 1
+      else if Owned[4] and (Rockets <> 0) then
+        FPending := 4
+      else if Owned[6] and (Cells > 40) then
+        FPending := 6
+      else
+        FPending := 0;
+      DropWeapon;
+      Exit;
+    end;
+    if W = 8 then
+      St := SSG_ATK[FWeaponStep]
+    else
+      St := GUN_ATK[W, FWeaponStep];
     if (FPending < 0) and RefireFrame(W, FWeaponStep) then
     begin
       if Held and HasAmmo then
@@ -1677,6 +1766,8 @@ begin
         FCarryRefire := Held;
         if Owned[5] and (Cells <> 0) then
           FPending := 5
+        else if Owned[8] and (Shells > 2) then
+          FPending := 8
         else if Owned[3] and (Ammo <> 0) then
           FPending := 3
         else if Owned[2] and (Shells <> 0) then
@@ -1833,6 +1924,9 @@ var
   Face, Delta: Cardinal;
 begin
   Inc(FLevelTime);
+  FSkipTouch := False;
+  FStartX := X;
+  FStartY := Y;
   TouchZ := Z;
   FPushing := False;
   if DamageCount > 0 then
@@ -1924,12 +2018,26 @@ begin
     if SideR then
       Inc(Side, SIDEMOVE[Speed]);
   end;
+  FSkipTouch := FMovePause > 0;
+  if FMovePause > 0 then
+  begin
+    Dec(FMovePause);
+    Forward := 0;
+    Side := 0;
+    Turn := 0;
+  end;
   Angle := AsU32(Int64(Angle) + Int64(Turn) shl 16);
   OnGround := Z <= FFloorZ;
   if OnGround and (Forward <> 0) then
     Thrust(Angle, Forward * 2048);
   if OnGround and (Side <> 0) then
     Thrust(AsU32(Int64(Angle) - ANG90), Side * 2048);
+  // O bob da arma usa o impulso deste tic, antes do atrito. O atrito corre
+  // no movimento e encolhe a velocidade; se o bob esperasse isso, a arma
+  // desceria um tic atras quando o seno fica logo acima de 6/16.
+  FBob := (FixedMul(FMomX, FMomX) + FixedMul(FMomY, FMomY)) div 4;
+  if FBob > MAXBOB then
+    FBob := MAXBOB;
   // O impulso so muda a velocidade. A posicao anda depois, no thinker, entao o
   // tiro deste tic sai de onde o jogador estava no inicio. O piso especial
   // tambem vale para essa posicao, a do fim do tic anterior.
@@ -1942,6 +2050,7 @@ begin
     begin
       case Weapon of
         2: Dec(Shells);
+        8: Dec(Shells, 2);
         4: Dec(Rockets);
         5, 6: Dec(Cells);
         0: ;
@@ -1959,14 +2068,21 @@ begin
           Pellets := 7;
         FMelee := Weapon = 0;
         AimSlope := MissileSlope(World, X, Y, Z, PLAYER_HEIGHT, Angle);
-        for N := 1 to Pellets do
-          Shoot(World, (FRefire = 0) and (Weapon <> 0) and (Weapon <> 2), AimSlope);
+        if Weapon = 8 then
+          for N := 1 to 20 do
+            Shoot(World, False, AimSlope, 524288, True)
+        else
+          for N := 1 to Pellets do
+            Shoot(World,
+              ((FRefire = 0) or ((Weapon = 3) and (FWeaponStep = 1) and (FRefire = 1)))
+              and (Weapon <> 0) and (Weapon <> 2), AimSlope);
         FMelee := False;
       end;
       Fired := True;
       case Weapon of
         0: PlaySfx('punch');
         2: PlaySfx('shotgn');
+        8: PlaySfx('dshtgn');
         3: PlaySfx('pistol');
         4: PlaySfx('rlaunc');
         5: PlaySfx('plasma');
@@ -2000,9 +2116,6 @@ begin
     if FDeltaView = 0 then
       FDeltaView := 1;
   end;
-  FBob := (FixedMul(FMomX, FMomX) + FixedMul(FMomY, FMomY)) div 4;
-  if FBob > MAXBOB then
-    FBob := MAXBOB;
   BobAng := ((8192 div 20) * FLevelTime) and 8191;
   BobAdd := FixedMul(FBob div 2, FineSin(Cardinal(BobAng) shl 19));
   ViewZ := AsI32(Int64(Z) + FViewHeight + BobAdd);
@@ -2089,6 +2202,7 @@ begin
     Ball.Radius := 13 * 65536
   else
     Ball.Radius := 8 * 65536;
+  Ball.BodyHeight := 8 * 65536;
   World.AddThing(Ball);
 end;
 
