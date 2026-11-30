@@ -142,7 +142,7 @@ object FormMain: TFormMain
   end
   object GameTimer: TTimer
     Enabled = False
-    Interval = 28
+    Interval = 1
     OnTimer = GameTimerTimer
     Left = 24
     Top = 24

@@ -145,6 +145,9 @@ type
     FFpsCount: Integer;
     FFpsShown: Integer;
     FFpsLabel: TLabel;
+    FFrameAccum: Double;
+    FFrameLast: Cardinal;
+    FInFrame: Boolean;
     FScale: Integer;
     FCrt: Boolean;
     FWantFull: Boolean;
@@ -181,6 +184,9 @@ type
     procedure FinishLevel;
     procedure CountLevel;
     procedure Compose;
+    procedure ThinkTic;
+    procedure DrawExtra;
+    procedure NoteFps;
     procedure FeedKey(Key: Integer; const Ch: string);
     procedure PaintFrame;
     procedure ApplyPalette;
@@ -2030,7 +2036,9 @@ begin
   FFpsLabel.Width := 160;
   FFpsLabel.Height := 28;
   FFpsLabel.Visible := FShowFps;
-  GameTimer.Interval := 28;
+  FFrameLast := TThread.GetTickCount;
+  FFrameAccum := 0;
+  GameTimer.Interval := 1;
   GameTimer.Enabled := True;
   Compose;
   if FMenu <> nil then
@@ -2314,7 +2322,60 @@ begin
   KeyChar := #0;
 end;
 
+procedure TFormMain.NoteFps;
+begin
+  Inc(FFpsCount);
+  if TThread.GetTickCount - FFpsStamp >= 1000 then
+  begin
+    FFpsShown := FFpsCount;
+    FFpsStamp := TThread.GetTickCount;
+    FFpsCount := 0;
+  end;
+end;
+
+procedure TFormMain.DrawExtra;
+begin
+  if not FWiping then
+  begin
+    Compose;
+    if FMenu <> nil then
+      FMenu.Draw(FFb);
+  end;
+  NoteFps;
+  PaintFrame;
+end;
+
 procedure TFormMain.GameTimerTimer(Sender: TObject);
+const
+  TickMs = 1000.0 / 35;
+var
+  Now: Cardinal;
+  N: Integer;
+begin
+  if FInFrame then
+    Exit;
+  FInFrame := True;
+  try
+    Now := TThread.GetTickCount;
+    FFrameAccum := FFrameAccum + (Now - FFrameLast);
+    FFrameLast := Now;
+    N := 0;
+    while (FFrameAccum >= TickMs) and (N < 5) do
+    begin
+      ThinkTic;
+      FFrameAccum := FFrameAccum - TickMs;
+      Inc(N);
+    end;
+    if FFrameAccum > TickMs * 5 then
+      FFrameAccum := 0;
+    if N = 0 then
+      DrawExtra;
+  finally
+    FInFrame := False;
+  end;
+end;
+
+procedure TFormMain.ThinkTic;
 var
   OldX, OldY: Integer;
   NeedWipe, Go: Boolean;
@@ -2500,13 +2561,7 @@ begin
   end;
   if FMenu <> nil then
     FMenu.Draw(FFb);
-  Inc(FFpsCount);
-  if TThread.GetTickCount - FFpsStamp >= 1000 then
-  begin
-    FFpsShown := FFpsCount;
-    FFpsStamp := TThread.GetTickCount;
-    FFpsCount := 0;
-  end;
+  NoteFps;
   PaintFrame;
 end;
 

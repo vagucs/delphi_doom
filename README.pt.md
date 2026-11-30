@@ -26,7 +26,7 @@ English version: [README.md](README.md)
 
 - Janela e cópia da tela: **FireMonkey** (`TForm`, `TImage`, `TBitmap`)
 - Framebuffer: 320×200, esticado numa janela de 640×480
-- Laço: um timer do FireMonkey avança o jogo e pinta o quadro
+- Laço: os pensadores avançam a 35 tics por segundo; o timer pinta o quadro atual em toda volta
 - Renderer: BSP, paredes com textura, planos de chão e teto, sprites, o sprite da arma
 - Mapa: VERTEXES, LINEDEFS, SIDEDEFS, SECTORS, SEGS, SSECTORS, NODES, THINGS, BLOCKMAP, REJECT
 - Jogo: andar, portas, elevadores, interruptores, saída, itens, armas, barra, automapa no Tab, som `DS*`, música MUS→MIDI, menu no Esc, contagem, derretimento ao trocar de fase, inimigos que olham, perseguem e atacam
@@ -127,20 +127,20 @@ O iOS está no projeto para uma compilação depois, no Mac. Som e música, hoje
 
 ## Desempenho
 
-Neste PC a janela FireMonkey fica em cerca de **30 FPS**. Esse é o topo desta versão. Um timer só avança o jogo e pinta o quadro, então o número do `-fps` é a velocidade do jogo. O intervalo do timer é 28 ms, e o timer do Windows cai perto de 30.
+O timer disparava a cada 28 ms, e isso segurava o jogo e a imagem perto de 30. Agora ele dispara a cada milissegundo. Os pensadores só avançam depois de 1000/35 ms. Cada volta pinta o quadro que já está na tela, então o `-fps` conta pinturas enquanto o jogo fica em 35 tics por segundo.
 
-A mesma comparação dos outros ports (320×200, janela, IWAD shareware). Aquelas árvores continuam em 35 Hz e o `-fps` mostra quantas vezes pintam. Esta árvore pinta e avança junto, então 30 é o quadro e o ritmo.
+A mesma comparação dos outros ports (320×200, janela, IWAD shareware). Aquelas árvores ficam em 35 Hz e o `-fps` mostra quantas vezes pintam. A linha do Delphi na tabela abaixo é o teto antigo do timer, de antes dessa separação.
 
 | Port | FPS típico |
 | --- | --- |
 | Harbour (`doom_hb`) | ~12 |
 | Python (`python_doom`) | ~8 |
 | PHP (`php_doom`) | ~20 |
-| Delphi (`delphi_doom`) | ~30 |
+| Delphi (`delphi_doom`) | ~30 enquanto o timer era de 28 ms |
 | Node (`node_doom`) | ~100 |
 | Java (`java_doom`) | ~180 (travado no vsync) |
 
-O Pascal compilado fica à frente do interpretador Python na mesma máquina. O timer do FireMonkey é o que segura esta versão em 30.
+O Pascal compilado fica à frente do interpretador Python na mesma máquina. Os pensadores ficam em 35 Hz, e a imagem é pintada em toda volta do timer.
 
 ---
 
@@ -247,7 +247,7 @@ Valem no alvo Windows. No Android a tela escolhe o WAD no lugar de `-iwad`.
 | Parâmetro | Descrição |
 | --- | --- |
 | `-crt` | Linhas de varredura sobre o quadro |
-| `-fps` | Quadros por segundo no canto. Conta as pinturas deste timer |
+| `-fps` | Quadros por segundo no canto. Conta as pinturas, não os tics do jogo |
 | `-fullscreen` | Começa em tela cheia |
 
 ### Jogo
